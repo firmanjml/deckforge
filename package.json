@@ -11,7 +11,7 @@
     "build:all": "npm run forge:build && npm run build"
   },
   "keywords": ["decky", "plugin", "trainer", "steam-deck", "deckforge"],
-  "author": "DeckForge",
+  "author": "firmanjml",
   "license": "GPL-3.0-or-later",
   "repository": "https://github.com/firmanjml/deckforge",
   "devDependencies": {
