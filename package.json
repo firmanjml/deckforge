@@ -13,6 +13,7 @@
   "keywords": ["decky", "plugin", "trainer", "steam-deck", "deckforge"],
   "author": "DeckForge",
   "license": "GPL-3.0-or-later",
+  "repository": "https://github.com/firmanjml/deckforge",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.11.0",
