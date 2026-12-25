@@ -110,6 +110,10 @@ The `validate` response must be `"ok": true`. Fix errors by reading the reported
 message (`llm.txt`, "Error-driven repair"). Do not paper over them. Both checks only prove the
 package loads, not that the memory behavior is correct.
 
+If the user has DeckForge Workbench running (`python tools/workbench call status`), offer
+to test each cheat in the game: `call on <package> --cheat <id>`, ask the user what they
+see, then `call off`. See `docs/DEVELOPMENT.md`, "Commands for AI agents and scripts".
+
 ### 6. Final report
 
 End with, in this order:

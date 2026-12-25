@@ -105,7 +105,23 @@ Say plainly if you cannot do that, and fall back to a skeleton package.
   restore any value you changed.
 - Do not install tools without telling the user what and why.
 
-**1. Value scan with Forge** (the primary tool). Build Forge, run
+**Use DeckForge Workbench when you can.** It connects to the Deck from the user's
+PC, so you can scan and try cheats without copying files. Read
+`docs/DEVELOPMENT.md`, "Commands for AI agents and scripts", then:
+
+- Run `python tools/workbench call status`. If it is not running, ask the user to
+  start `python tools/workbench deck@<deck-ip>`. SSH may ask for their password.
+- Send the scan commands below with `call raw`, and try a finding with `call check`,
+  then `call on` or `call set`. Run `call off` when you finish.
+- Write `.asm` and `.lua` files in the folder that `status` shows as `scriptsFolder`,
+  and link them from the cheat file with `asmFile`, `luaFile`, `requires` and
+  `setupFiles`. The user sees them in the Scripts tab. Do not overwrite a script
+  there that you did not write without asking.
+- Ask the user before using `--force` or `--overwrite`. Both can lose something.
+- An `ok` reply proves the engine applied the change, not that the cheat works in
+  the game. Ask the user what they see on the Deck.
+
+**1. Value scan with Forge** (the primary tool). Without DeckForge Workbench, build Forge, run
 `deckforge-engine`, and send one JSON request per line (see
 `docs/DEVELOPMENT.md`, "Finding addresses with Forge commands"):
 
@@ -316,6 +332,10 @@ The `validate` response must have `"ok": true`. If a check fails, read the error
 code and message, fix the cause (`llm.txt`, "Error-driven repair"), and run it
 again. Both checks prove only that the package loads, not that the memory
 behavior is right.
+
+If the user has DeckForge Workbench running (`python tools/workbench call status`), offer
+to test each cheat in the game: `call on <package> --cheat <id>`, ask the user what they
+see, then `call off`. See `docs/DEVELOPMENT.md`, "Commands for AI agents and scripts".
 
 ### 9. Final report
 

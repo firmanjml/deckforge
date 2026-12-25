@@ -16,7 +16,13 @@ import {
   TextField,
   staticClasses,
 } from "@decky/ui";
-import { definePlugin, routerHook, toaster } from "@decky/api";
+import {
+  addEventListener,
+  definePlugin,
+  removeEventListener,
+  routerHook,
+  toaster,
+} from "@decky/api";
 import { FaGamepad, FaStore, FaSyncAlt } from "react-icons/fa";
 
 import { ForgeError, backend } from "./lib/backend";
@@ -340,8 +346,17 @@ function TitleView() {
 
 const STORE_ROUTE = "/deckforge/store";
 
+// Sent by Relay when DeckForge Workbench changes the game from a PC.
+const WORKBENCH_NOTICE = "workbench_notice";
+
+const showWorkbenchNotice = (text: string) => {
+  toaster.toast({ title: "DeckForge", body: `Workbench: ${text}` });
+};
+
 export default definePlugin(() => {
   routerHook.addRoute(STORE_ROUTE, StorePage);
+  // Registered here, not in Content, so it works while the panel is closed.
+  addEventListener<[text: string]>(WORKBENCH_NOTICE, showWorkbenchNotice);
 
   return {
     name: "DeckForge",
@@ -350,6 +365,7 @@ export default definePlugin(() => {
     icon: <FaGamepad />,
     onDismount() {
       routerHook.removeRoute(STORE_ROUTE);
+      removeEventListener<[text: string]>(WORKBENCH_NOTICE, showWorkbenchNotice);
     },
   };
 });

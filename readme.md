@@ -78,6 +78,37 @@ To remove your installed trainers as well, also delete `~/homebrew/data/DeckForg
 3. If the game has no trainer yet, select the store icon next to the DeckForge title, open the **Browse** tab, and install one.
 4. Use the toggles, number fields, and buttons to control the cheats.
 
+## DeckForge Workbench
+
+Workbench is a tool for making trainers. Write a cheat in your browser on a PC, send it to the game running on your Deck, and see whether it works, without writing `trainer.json` or copying files each time.
+
+![DeckForge Workbench with an Infinite Health cheat open and the test panel on the right](docs/images/workbench.webp)
+
+Turn on SSH on the Deck, start a game, then run this from a clone of this repository on your PC:
+
+```bash
+python tools/workbench deck@<your-deck-ip>
+```
+
+- **Cheats:** build a code patch, a number, or a script, and turn it on or off in the live game.
+- **Scripts:** edit Auto Assembler and Lua files, with errors linked to the failing line.
+- **Scanner:** find a value in memory and turn it into a cheat.
+- **Save to trainer:** add a working cheat to a trainer package.
+
+### Testing with AI agents
+
+AI coding agents, such as Claude Code, can use the same session from the command line. An agent can scan memory, send a cheat to the running game, read the result or error, fix it, and save it to a trainer:
+
+```bash
+python tools/workbench call status
+python tools/workbench call on cheat.json
+python tools/workbench call off
+```
+
+Each command prints JSON. Everything the agent sends appears in Workbench's Activity panel, so you can follow along. The agent cannot see the game, so it still needs you to confirm that a cheat works.
+
+This repository includes a [`workbench-trainer`](.claude/skills/workbench-trainer/SKILL.md) skill that guides an agent through the process. See the [Workbench guide](docs/DEVELOPMENT.md#deckforge-workbench) for all options and the [agent commands](docs/DEVELOPMENT.md#commands-for-ai-agents-and-scripts).
+
 ## How it works
 
 ```text
@@ -154,6 +185,7 @@ deckforge/
 │       ├── autoasm/         CE-style Auto Assembler implementation
 │       ├── trainer/         schema, loader, validation, package runtime
 │       └── store/           remote trainer catalog/install support
+├── tools/workbench/         write and test cheats on the Deck from a PC
 ├── fixtures/trainers/       development-only trainer packages
 ├── docs/                    deeper architecture/development/store notes
 ├── bin/                     staged deckforge-engine binary
@@ -239,6 +271,8 @@ A package is a directory named with the game's Steam AppID:
 ```
 
 For local development, place it under `fixtures/trainers/<appid>/` or point `DECKFORGE_TRAINER_DIR` at another root. `game.steamAppId` must match the directory name.
+
+To try a cheat in a running game before writing any files, use [DeckForge Workbench](#deckforge-workbench) from your PC.
 
 A minimal trainer:
 

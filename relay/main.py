@@ -7,6 +7,7 @@ here — Relay is transport only.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 
@@ -22,6 +23,7 @@ except ImportError:  # allow local testing without the Decky runtime
     _HAS_DECKY = False
 
 from engine import Engine, EngineError  # noqa: E402
+from notices import listen  # noqa: E402
 
 
 def _log(msg: str) -> None:
@@ -43,8 +45,23 @@ class Plugin:
             _log(f"DeckForge relay failed to start engine: {e}")
             # Keep a broken engine handle so RPC calls return ENGINE_NOT_RUNNING
             # envelopes instead of crashing; Decky can reload to retry.
+        try:
+            self.notices = await listen(self._show_workbench_notice)
+        except (OSError, AttributeError) as e:  # AttributeError: not on Linux
+            _log(f"Workbench notifications are off: {e}")
+
+    def _show_workbench_notice(self, text: str) -> None:
+        if _HAS_DECKY and decky is not None:
+            task = asyncio.ensure_future(decky.emit("workbench_notice", text))
+            # asyncio keeps only weak references to running tasks.
+            self._emitting = getattr(self, "_emitting", set())
+            self._emitting.add(task)
+            task.add_done_callback(self._emitting.discard)
 
     async def _unload(self) -> None:
+        notices = getattr(self, "notices", None)
+        if notices is not None:
+            notices.close()
         engine = getattr(self, "engine", None)
         if engine is not None:
             await engine.stop()

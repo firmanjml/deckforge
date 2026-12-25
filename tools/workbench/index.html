@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeckForge Workbench</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23ee7b30'/%3E%3Cpath d='M4 11.5h8M5 8h6l1.5-3h-9z' stroke='%23241004' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+<script src="cheats.js" defer></script>
+<script src="editor.js" defer></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-chevron" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-power" viewBox="0 0 16 16"><path d="M8 2v5.5M4.7 4.3a5 5 0 1 0 6.6 0"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.3 3.3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6L13 6M13 2.5V6H9.5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.7 7v4M9.3 7v4"/></symbol>
+  <symbol id="i-save" viewBox="0 0 16 16"><path d="M8 2v7.5M5 6.7l3 3 3-3M2.5 10.5v3h11v-3"/></symbol>
+  <symbol id="i-target" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4.5"/><path d="M8 1.5v4M8 10.5v4M1.5 8h4M10.5 8h4"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 16 16"><path d="M10.5 3 13 5.5 5.5 13H3v-2.5z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></symbol>
+  <symbol id="i-send" viewBox="0 0 16 16"><path d="M5 3v10l8-5z"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 3v10M4 9l4 4 4-4"/></symbol>
+  <symbol id="i-patch" viewBox="0 0 16 16"><path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4"/></symbol>
+  <symbol id="i-value" viewBox="0 0 16 16"><path d="M6.5 2.5 5 13.5M11 2.5 9.5 13.5M2.8 6h10.8M2.4 10h10.8"/></symbol>
+  <symbol id="i-freeze" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="6.5" rx="1"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></symbol>
+  <symbol id="i-asm" viewBox="0 0 16 16"><path d="M4 1.8h5L12.5 5v9.2H4zM6.2 8h4M6.2 11h4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><path d="M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="m3 8.5 3.2 3.2L13 5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2 1.8 13.2h12.4zM8 6.5v3.2M8 11.6v.1"/></symbol>
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M13 8H3M7 4 3 8l4 4"/></symbol>
+</svg>
+
+<header class="bar">
+  <h1><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h20v3c-3.5 0-6 1.8-6 4.5V15h2.5v4h-13v-4H8v-1.5C8 11 6 9.5 2 9.5z"/></svg><span>Workbench</span></h1>
+  <div class="tabs" role="tablist" aria-label="Workspace" data-tabs="work">
+    <button role="tab" type="button" data-panel="cheat">Cheats</button>
+    <button role="tab" type="button" data-panel="scripts">Scripts</button>
+    <button role="tab" type="button" data-panel="scanner">Scanner</button>
+    <button role="tab" type="button" data-panel="process">Game</button>
+  </div>
+  <div id="game" class="game" role="status">Connecting…</div>
+  <button id="attach" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Find game</button>
+  <button id="goto-open" type="button" class="quiet" aria-label="Go to a cheat or script" title="Go to a cheat or script (Ctrl+K)"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><kbd>Ctrl K</kbd></button>
+</header>
+
+<main>
+  <section id="cheat" role="tabpanel" class="view">
+    <nav class="side" aria-label="Your cheats">
+      <div class="side-head"><h2>Cheats</h2><button id="new" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div>
+      <ul id="cheats" class="list"></ul>
+    </nav>
+    <form id="form" class="work" autocomplete="off" spellcheck="false">
+      <div class="title">
+        <input name="name" aria-label="Cheat name" placeholder="Name this cheat">
+        <button type="button" id="duplicate" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Duplicate</button>
+        <button type="button" id="delete" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
+      </div>
+
+      <div class="group">
+        <div class="choice kinds" role="radiogroup" aria-label="What it does">
+          <label><input type="radio" name="kind" value="patch"><span><svg class="icon" aria-hidden="true"><use href="#i-patch"/></svg>Replace code</span></label>
+          <label><input type="radio" name="kind" value="value"><span><svg class="icon" aria-hidden="true"><use href="#i-value"/></svg>Set a number</span></label>
+          <label><input type="radio" name="kind" value="freeze"><span><svg class="icon" aria-hidden="true"><use href="#i-freeze"/></svg>Hold a number</span></label>
+          <label><input type="radio" name="kind" value="asm"><span><svg class="icon" aria-hidden="true"><use href="#i-asm"/></svg>Run a script</span></label>
+        </div>
+        <p id="kind-note" class="hint"></p>
+      </div>
+
+      <fieldset data-kind="patch value freeze">
+        <legend>Find the address</legend>
+        <div class="choice" role="radiogroup" aria-label="Find the address by">
+          <label><input type="radio" name="find" value="signature"><span>Signature</span></label>
+          <label><input type="radio" name="find" value="module_offset"><span>Module + offset</span></label>
+          <label><input type="radio" name="find" value="pointer"><span>Pointer</span></label>
+          <label><input type="radio" name="find" value="script"><span>Lua script</span></label>
+          <label><input type="radio" name="find" value="absolute"><span>Fixed address</span></label>
+        </div>
+        <div class="path" data-find="signature module_offset pointer">
+          <label class="field">Module
+            <input name="module" class="code" list="modules" placeholder="Game.exe"></label>
+          <span class="op" aria-hidden="true">+</span>
+          <label class="field"><span id="offset-label" class="label">Offset</span> <input name="offset" class="code" placeholder="0x0"></label>
+        </div>
+        <datalist id="modules"></datalist>
+        <label class="field" data-find="signature">Signature (AOB)
+          <input name="pattern" class="code" placeholder="89 43 20 48 8B ?? ??"></label>
+        <label class="field" data-find="pointer">Pointer offsets, in order
+          <input name="offsets" class="code" placeholder="0x20, 0x18, 0x8"></label>
+        <p id="chain" class="chain code" data-find="pointer"></p>
+        <label class="field" data-find="absolute">Address
+          <input name="address" class="code" placeholder="0x7F0012345678">
+          <span class="hint">Only works until the game restarts.</span></label>
+        <div class="field" data-find="script" data-link="luaFile" data-ending=".lua"><span class="label">Lua script that returns the address</span>
+          <div class="picker"><select name="luaFile" class="code" aria-label="Lua script that returns the address"></select>
+            <button type="button" class="edit"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit</button>
+            <button type="button" class="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div></div>
+      </fieldset>
+
+      <fieldset data-kind="patch">
+        <legend>Replace the bytes</legend>
+        <div class="pair">
+          <label class="field">Original bytes <input name="expected" class="code" placeholder="89 43 20"></label>
+          <label class="field">New bytes <input name="enabled" class="code" placeholder="90 90 90"></label>
+        </div>
+        <div id="bytes" class="bytes" hidden>
+          <div class="cells" id="cells"></div>
+          <div class="bytes-foot"><p id="bytes-note"></p>
+            <button type="button" id="nop">Fill with NOP</button></div>
+        </div>
+      </fieldset>
+
+      <fieldset data-kind="value freeze">
+        <legend>The number</legend>
+        <div class="number">
+          <label class="field">Value <input name="value" class="code" placeholder="999"></label>
+          <label class="field">Type
+            <select name="valueType">
+              <option>int32</option><option>float32</option><option>int64</option><option>float64</option>
+              <option>int16</option><option>int8</option><option>uint8</option><option>uint16</option>
+              <option>uint32</option><option>uint64</option>
+            </select></label>
+          <label class="field" data-kind="freeze">Write every (ms) <input name="interval" class="code"></label>
+        </div>
+        <label class="check" data-kind="freeze"><input type="checkbox" name="restore"> Put the old value back when turned off</label>
+      </fieldset>
+
+      <fieldset data-kind="asm">
+        <legend>The script</legend>
+        <div class="field" data-link="asmFile" data-ending=".asm"><span class="label">Assembly script</span>
+          <div class="picker"><select name="asmFile" class="code" aria-label="Assembly script"></select>
+            <button type="button" class="edit"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit</button>
+            <button type="button" class="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div></div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Requires</legend>
+        <div class="pair">
+          <div class="field" data-links="requires" data-ending=".asm"><span class="label">Bootstrap scripts</span>
+            <ol class="links"></ol>
+            <div class="picker"><select class="code" aria-label="Add to Bootstrap scripts"></select>
+              <button type="button" class="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div>
+            <span class="hint">Started before this cheat, from top to bottom. Cheats that need the same one share it.</span></div>
+          <div class="field" data-links="setupFiles" data-ending=".lua"><span class="label">Lua helpers</span>
+            <ol class="links"></ol>
+            <div class="picker"><select class="code" aria-label="Add to Lua helpers"></select>
+              <button type="button" class="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div>
+            <span class="hint">Functions that your Lua address script can call.</span></div>
+        </div>
+        <label class="field short">Game process
+          <input name="process" class="code" placeholder="Same as the game found">
+          <span class="hint">Only needed when the code is in a different program.</span></label>
+      </fieldset>
+    </form>
+  </section>
+
+  <section id="scripts" role="tabpanel" class="view" hidden>
+    <nav class="side" aria-label="Your scripts">
+      <div class="side-head"><h2>Scripts</h2><button id="new-script" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New</button></div>
+      <ul id="files" class="list"></ul>
+      <p id="no-files" class="hint" hidden>No scripts yet.</p>
+    </nav>
+    <div class="work">
+      <div id="open-files" class="open-files"></div>
+      <div id="no-open" class="empty">
+        <h2>No script open</h2>
+        <p>Choose a script from the list, or create one. A cheat then links to it from the Cheats tab.</p>
+        <p>They are ordinary files, so you can also edit them in VS Code:</p>
+        <p id="folder" class="code"></p>
+      </div>
+      <div id="editor" hidden>
+        <div class="editor">
+          <div class="gutter" aria-hidden="true"><div id="lines"></div></div>
+          <div class="area">
+            <div id="line-here" class="band" aria-hidden="true"></div>
+            <div id="line-bad" class="band" aria-hidden="true" hidden></div>
+            <pre id="paint" aria-hidden="true"></pre>
+            <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"
+              title="Tab indents. Press Escape first to move on with Tab. Ctrl+/ comments a line."></textarea>
+          </div>
+        </div>
+        <div class="status-bar">
+          <button type="button" id="save-script"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg>Save</button>
+          <button type="button" id="rename-script" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Rename</button>
+          <button type="button" id="delete-script" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
+          <span id="editor-status" role="status"></span>
+          <span id="used-by"></span>
+          <span id="cursor"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="scanner" role="tabpanel" class="view" hidden>
+    <div class="side">
+      <div class="side-head"><h2>Find a number</h2></div>
+      <form id="scan" class="stack" autocomplete="off">
+        <label class="field">Number in the game now <input name="value" class="code" placeholder="Leave empty if hidden"></label>
+        <label class="field">Type
+          <select name="valueType">
+            <option>int32</option><option>float32</option><option>int64</option><option>float64</option>
+            <option>int16</option><option>int8</option>
+          </select></label>
+        <label class="field" id="tolerance" hidden>Within ± <input name="tolerance" class="code" placeholder="0.5"></label>
+        <button type="submit" class="primary" id="first"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>First scan</button>
+        <div id="narrow" class="stack" hidden>
+          <p>Change the number in the game, then keep the ones that:</p>
+          <div class="modes">
+            <button type="button" data-mode="exact">Match the number above</button>
+            <button type="button" data-mode="increased"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg>Went up</button>
+            <button type="button" data-mode="decreased"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>Went down</button>
+            <button type="button" data-mode="changed">Changed</button>
+            <button type="button" data-mode="unchanged">Stayed the same</button>
+          </div>
+        </div>
+        <ol id="steps" class="steps" aria-label="Scans so far" hidden></ol>
+        <button type="button" id="again" class="quiet" hidden><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>New scan</button>
+      </form>
+    </div>
+    <div class="work">
+      <div id="matches">
+        <div class="table-head">
+          <p id="scan-status" role="status">Enter a number you can see in the game, such as your ammo, and start a scan.</p>
+          <button type="button" id="reread" hidden><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Read values again</button>
+        </div>
+        <div class="scroll" id="found" hidden>
+          <table>
+            <thead><tr><th>Address</th><th>Before</th><th>Now</th><th>Place</th><th><span class="sr">Actions</span></th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div id="chains" hidden>
+        <button type="button" id="chains-back" class="quiet"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>Back to results</button>
+        <h2 id="chains-title" tabindex="-1"></h2>
+        <p id="chains-note" class="hint" role="status"></p>
+        <div class="scroll" id="chains-table"><table>
+          <thead><tr><th>Module</th><th>Offset</th><th>Pointer offsets</th><th><span class="sr">Actions</span></th></tr></thead>
+          <tbody id="chain-rows"></tbody>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="process" role="tabpanel" class="view" hidden>
+    <div class="side" id="process-side">
+      <div class="side-head"><h2>Process</h2><button type="button" id="refresh-process"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></div>
+      <dl id="facts" class="facts"></dl>
+    </div>
+    <div class="work">
+      <p id="no-process" class="empty">Start a game on the Deck, then select Find game.</p>
+      <div id="has-process" hidden>
+        <div class="table-head">
+          <h2>Modules</h2>
+          <span id="module-count" class="hint"></span>
+          <label class="search"><span class="sr">Filter modules</span><input id="filter" type="search" placeholder="Filter modules"></label>
+        </div>
+        <div class="scroll"><table>
+          <thead><tr><th>Name</th><th>Base</th><th>File</th><th><span class="sr">Actions</span></th></tr></thead>
+          <tbody id="module-rows"></tbody>
+        </table></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<aside id="run" class="run" aria-label="Test in the game">
+  <div class="run-head">
+    <h2 id="run-name"></h2>
+    <p id="run-state" role="status"></p>
+    <p id="run-other" class="hint" hidden></p>
+  </div>
+  <div class="run-buttons">
+    <button class="primary" type="button" data-kind="patch freeze asm" data-action="on"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>Send and turn on</button>
+    <button class="primary" type="button" data-kind="value" data-action="set"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>Send and write</button>
+    <button type="button" id="turn-off"><svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>Turn off</button>
+    <button type="button" data-kind="value freeze" data-action="check"><svg class="icon" aria-hidden="true"><use href="#i-target"/></svg>Check address</button>
+    <span class="keys">Ctrl+Enter sends</span>
+  </div>
+  <div id="outcome" class="outcome" role="status" hidden></div>
+  <button type="button" id="save"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg>Save to trainer</button>
+</aside>
+
+<aside class="dock folded" aria-label="Activity and engine">
+  <div id="grip" class="grip" role="separator" aria-orientation="horizontal" aria-label="Panel height" tabindex="0"></div>
+  <div class="dock-head">
+    <div class="tabs" role="tablist" aria-label="Activity and engine" data-tabs="dock">
+      <button role="tab" type="button" data-panel="activity">Activity</button>
+      <button role="tab" type="button" data-panel="log">Engine log</button>
+      <button role="tab" type="button" data-panel="commands">Commands</button>
+    </div>
+    <span id="latest" class="latest"></span>
+    <button type="button" id="fold" class="quiet" aria-expanded="false" aria-label="Bottom panel" title="Show panel"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+  </div>
+  <section id="activity" role="tabpanel" class="dock-panel">
+    <p id="no-activity" class="hint">Everything sent to the game appears here, including what AI agents send.</p>
+    <ol id="entries"></ol>
+  </section>
+  <section id="log" role="tabpanel" class="dock-panel" hidden><pre id="log-text" class="code"></pre></section>
+  <section id="commands" role="tabpanel" class="dock-panel" hidden>
+    <form id="command" class="command">
+      <div>
+        <label class="field">Start from
+          <select id="examples">
+            <option value="">Choose a command</option>
+            <option value='{"command": "get_status"}'>Engine status</option>
+            <option value='{"command": "read_bytes", "address": "0x0", "size": 32}'>Read bytes</option>
+            <option value='{"command": "read_value", "address": "0x0", "width": 4}'>Read a number</option>
+            <option value='{"command": "write_value", "address": "0x0", "value": 100, "width": 4}'>Write a number</option>
+            <option value='{"command": "scan_string", "pattern": "text", "max_results": 20}'>Find text</option>
+            <option value='{"command": "scan_classify", "address": "0x0"}'>Is an address in a module?</option>
+            <option value='{"command": "pointer_scan", "address": "0x0", "max_depth": 3}'>Find pointers to an address</option>
+          </select></label>
+        <button type="submit"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>Send command</button>
+        <label class="field">Command <textarea id="raw" class="code" rows="3" spellcheck="false">{"command": "get_status"}</textarea></label>
+      </div>
+      <pre id="reply" class="code" role="status">The reply appears here.</pre>
+    </form>
+  </section>
+</aside>
+
+<dialog id="script-dialog" aria-labelledby="script-title">
+  <form id="script-form" autocomplete="off" spellcheck="false">
+    <h2 id="script-title">New script</h2>
+    <label class="field" id="template-field">Start with
+      <select name="template">
+        <option value="code">Code hook</option>
+        <option value="pointer">Pointer hook and its Lua</option>
+        <option value="asm">Empty assembly script</option>
+        <option value="lua">Lua script</option>
+      </select></label>
+    <label class="field">File name <input name="name" class="code" required>
+      <span class="hint">Use / for folders, such as common/player.asm.</span></label>
+    <div id="pointer-fields" class="pointer-fields" hidden>
+      <p class="hint">Catches the address of something in the game, such as the player, when the game's own code uses it.</p>
+      <label class="field">Module <input name="module" class="code" placeholder="Game.exe"></label>
+      <label class="field">Signature of the code that uses it
+        <input name="pattern" class="code" placeholder="F3 0F 10 83 ?? ?? ?? ?? 0F 2F C1"></label>
+      <label class="field">Original bytes to replace
+        <input name="original" class="code" placeholder="F3 0F 10 83 20 01 00 00">
+        <span class="hint">Whole instructions from the start of the signature, 5 bytes or more. Leave out jumps, calls and anything using [rip+…].</span></label>
+      <div class="grid">
+        <label class="field">Register holding it <select name="register" class="code"><option>rax</option><option selected>rbx</option><option>rcx</option><option>rdx</option><option>rsi</option><option>rdi</option><option>rbp</option><option>r8</option><option>r9</option><option>r10</option><option>r11</option><option>r12</option><option>r13</option><option>r14</option><option>r15</option></select></label>
+        <label class="field">Position of the number <input name="field" class="code" placeholder="0x120"></label>
+        <label class="field">Pointer name <input name="symbol" class="code" value="playerPtr"></label>
+      </div>
+    </div>
+    <p id="script-error" class="bad" role="alert"></p>
+    <div class="buttons end">
+      <button type="button" id="script-cancel">Cancel</button>
+      <button type="submit" id="script-submit" class="primary">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div class="buttons end">
+      <button value="" autofocus>Cancel</button>
+      <button id="ask-yes" value="yes" class="primary"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="goto" aria-label="Go to">
+  <input id="goto-text" class="find" role="combobox" aria-label="Go to a cheat, script or tab" aria-expanded="true"
+    aria-controls="goto-list" autocomplete="off" spellcheck="false" placeholder="Go to a cheat, script or tab">
+  <ul id="goto-list" role="listbox" aria-label="Matches"></ul>
+  <p id="goto-none" class="hint" hidden>Nothing matches.</p>
+</dialog>
+</body>
+</html>
