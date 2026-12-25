@@ -487,8 +487,8 @@ impl TrainerRuntime {
     }
 
     /// Best-effort cleanup while the process is still alive (trainer reload /
-    /// unload): run `[DISABLE]` for every active Auto Assembler cheat and
-    /// every initialized bootstrap component, then clear session state.
+    /// unload): restore byte patches, run `[DISABLE]` for active Auto Assembler
+    /// cheats and initialized bootstrap components, then clear session state.
     pub fn shutdown(&mut self, mem: &MemoryAccess, maps: &[MemoryRegion]) {
         // First, because a freeze resolver may need a symbol from a component.
         let freezes: Vec<(String, resolver::Resolver)> = self
@@ -514,6 +514,15 @@ impl TrainerRuntime {
     }
 
     fn shutdown_impl(&mut self, ops: &dyn MemoryOps) {
+        for (id, patch) in &mut self.patches {
+            if patch.is_enabled() {
+                if let Err(error) =
+                    patch.disable_with(id, |addr, bytes| ops.write_bytes(addr, bytes))
+                {
+                    eprintln!("[forge] shutdown: restore patch '{id}' failed: {error}");
+                }
+            }
+        }
         let aa: Vec<String> = self.aa_enabled.iter().cloned().collect();
         {
             let runner = self.runner(ops);
@@ -700,6 +709,27 @@ dealloc(newmem2)
         mem.plant(0x401000, &[0xF3, 0x0F, 0x11, 0x83, 0x20, 0x01, 0x00, 0x00]);
         mem.plant(0x402000, &[0xF3, 0x0F, 0x11, 0x8B, 0x20, 0x01, 0x00, 0x00]);
         mem
+    }
+
+    #[test]
+    fn trainer_unload_restores_declarative_patches_before_discarding_state() {
+        let memory = mock_game();
+        let mut runtime = TrainerRuntime::new(test_def(std::path::Path::new(".")));
+        let original = memory.peek(0x401000, 8);
+        memory.plant(0x401000, &[0x90; 8]);
+        runtime.patches.insert(
+            "byte_patch".into(),
+            PatchRuntime {
+                enabled: true,
+                resolved_address: Some(0x401000),
+                original_bytes: Some(original.clone()),
+            },
+        );
+        runtime.shutdown_impl(&memory);
+        assert_eq!(memory.peek(0x401000, 8), original);
+        assert!(!runtime.is_enabled("byte_patch"));
+        runtime.shutdown_impl(&memory); // repeated cleanup must be harmless
+        assert_eq!(memory.peek(0x401000, 8), original);
     }
 
     /// Full lifecycle: enable two cheats sharing one bootstrap component,

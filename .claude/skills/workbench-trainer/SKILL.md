@@ -107,7 +107,8 @@ Skip this if a document already gives a signature, offset or chain.
 `read_value` and `write_value` only handle integers properly. For a `float32`, use a
 cheat file with `valueType`.
 
-**Check module names.** Engines up to v0.1.5 can name the wrong module in
+**Check module names.** Engines before v0.1.2, and unreleased test
+builds numbered up to v0.1.5, can name the wrong module in
 `scan_classify` and `pointer_scan`, often `ntdll.so`, and then `is_static` is wrong
 too. The version is in the `log` of `call status`. Treat a
 module that is not the game's `.exe` or its own `.dll`, or an offset larger than the

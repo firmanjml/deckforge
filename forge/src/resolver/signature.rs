@@ -375,6 +375,7 @@ mod live_tests {
             writable: false,
             executable: false,
             private: true,
+            offset: 0,
             path: path.map(str::to_string),
         }
     }

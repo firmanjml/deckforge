@@ -3,9 +3,11 @@
 //! Given a Steam AppID, find the real game process — not helper processes like
 //! `steam`, `steamwebhelper`, `wineserver`, `pressure-vessel`, Proton launchers,
 //! or crash handlers. The heuristic reads each candidate's `environ` for the
-//! Steam AppID and excludes known helpers. Selection can be refined later.
+//! Steam AppID and excludes known helpers. Installed trainers also constrain
+//! selection to processes that have their configured executable mapped.
 
 use crate::error::{EngineError, EngineResult};
+use crate::memory::regions::{module_base, parse_maps};
 
 use super::procfs::{list_processes, read_environ, GameProcess, ProcInfo};
 
@@ -62,19 +64,18 @@ pub fn list_candidate_processes(app_id: u64) -> EngineResult<Vec<ProcInfo>> {
 /// Find the best game process for `app_id`.
 ///
 /// Among candidates (env references the AppID, not a helper), prefer the one
-/// with the most memory regions — the actual game binary has far more mapped
-/// memory than launchers and helpers.
-pub fn find_game_process(app_id: u64) -> EngineResult<GameProcess> {
+/// with the most memory regions. When a trainer specifies a module, require
+/// that module to be mapped first: a launcher can otherwise win during startup
+/// and remain attached long after the real game has launched.
+pub fn find_game_process(app_id: u64, expected_module: Option<&str>) -> EngineResult<GameProcess> {
     let candidates = list_candidate_processes(app_id)?;
-    let best = candidates
-        .into_iter()
-        .max_by_key(|p| {
-            // Count memory map entries as a proxy for process size — the real
-            // game has hundreds/thousands of mapped regions; helpers have few.
+    let best = select_candidate(
+        candidates.into_iter().map(|p| {
             let maps = std::fs::read_to_string(format!("/proc/{}/maps", p.pid)).unwrap_or_default();
-            maps.lines().filter(|l| !l.trim().is_empty()).count()
-        })
-        .ok_or(EngineError::ProcessNotFound)?;
+            (p, maps)
+        }),
+        expected_module,
+    )?;
 
     let executable = best
         .cmdline
@@ -93,6 +94,73 @@ pub fn find_game_process(app_id: u64) -> EngineResult<GameProcess> {
         executable: executable_basename,
         command_line: best.cmdline.join(" "),
     })
+}
+
+fn select_candidate(
+    candidates: impl IntoIterator<Item = (ProcInfo, String)>,
+    expected_module: Option<&str>,
+) -> EngineResult<ProcInfo> {
+    candidates
+        .into_iter()
+        .filter(|(_, maps)| {
+            expected_module.is_none_or(|module| module_base(&parse_maps(maps), module).is_some())
+        })
+        .max_by_key(|(_, maps)| maps.lines().filter(|line| !line.trim().is_empty()).count())
+        .map(|(process, _)| process)
+        .ok_or(EngineError::ProcessNotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(pid: i32, module: &str, count: usize) -> (ProcInfo, String) {
+        let process = ProcInfo {
+            pid,
+            comm: module.to_string(),
+            cmdline: vec![module.to_string()],
+        };
+        let maps = format!("1000-2000 r--p 00000000 00:00 1 /games/Game With Spaces/{module}\n")
+            .repeat(count);
+        (process, maps)
+    }
+
+    #[test]
+    fn trainer_module_wins_over_larger_launcher() {
+        let selected = select_candidate(
+            [
+                candidate(1, "launcher.exe", 20),
+                candidate(2, "Game.exe", 2),
+            ],
+            Some("game.EXE"),
+        )
+        .unwrap();
+        assert_eq!(selected.pid, 2);
+    }
+
+    #[test]
+    fn waits_for_trainer_module_instead_of_attaching_to_helper() {
+        let mut helper = candidate(1, "winedevice.exe", 20);
+        // Even a matching command line is insufficient until the PE is mapped.
+        helper.0.cmdline = vec!["Game.exe".to_string()];
+        assert!(matches!(
+            select_candidate([helper], Some("Game.exe")),
+            Err(EngineError::ProcessNotFound)
+        ));
+    }
+
+    #[test]
+    fn no_trainer_preserves_largest_process_selection() {
+        let selected = select_candidate(
+            [
+                candidate(1, "launcher.exe", 2),
+                candidate(2, "Game.exe", 20),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.pid, 2);
+    }
 }
 
 /// Inspect a specific pid (for future developer-mode manual selection).

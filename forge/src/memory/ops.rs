@@ -94,10 +94,56 @@ fn read_size_of_image(mem: &MemoryAccess, base: usize) -> Option<usize> {
         .map(|v| v as usize)
 }
 
-/// The address span of a module: `[base, base + SizeOfImage)`. Under Proton
-/// most PE sections are mapped anonymous, so path-based region filtering
-/// alone misses nearly all of the module; the PE span is what CE scans.
-/// Falls back to the path-matched region extent.
+/// Memory size of a native library from its ELF program headers, in whole pages.
+/// `None` when unreadable or not ELF.
+fn read_elf_size(mem: &MemoryAccess, base: usize) -> Option<usize> {
+    const PAGE: usize = 0x1000;
+    const PT_LOAD: u32 = 1;
+    let ident = mem.read_bytes(base, 5).ok()?;
+    let is64 = match (ident.get(..4)?, ident.get(4)?) {
+        (b"\x7FELF", 2) => true,
+        (b"\x7FELF", 1) => false,
+        _ => return None,
+    };
+    let word = |addr: usize| {
+        if is64 {
+            mem.read_u64(addr).ok().map(|v| v as usize)
+        } else {
+            mem.read_u32(addr).ok().map(|v| v as usize)
+        }
+    };
+    // Field offsets in the file header, then in each program header.
+    let (table, entry_size, vaddr, memsz) = if is64 {
+        (0x20, 0x36, 0x10, 0x28)
+    } else {
+        (0x1C, 0x2A, 0x08, 0x14)
+    };
+    let table = base.checked_add(word(base + table)?)?;
+    let count = mem.read_u16(base + entry_size + 2).ok()? as usize;
+    let entry_size = mem.read_u16(base + entry_size).ok()? as usize;
+
+    let (mut low, mut high) = (usize::MAX, 0);
+    for i in 0..count {
+        let entry = table.checked_add(i * entry_size)?;
+        if mem.read_u32(entry).ok()? == PT_LOAD {
+            let start = word(entry + vaddr)?;
+            low = low.min(start);
+            high = high.max(start.checked_add(word(entry + memsz)?)?);
+        }
+    }
+    let size = high.checked_next_multiple_of(PAGE)?.checked_sub(low / PAGE * PAGE)?;
+    (size > 0).then_some(size)
+}
+
+/// The size a module declares for itself in its PE or ELF header.
+fn read_module_size(mem: &MemoryAccess, base: usize) -> Option<usize> {
+    read_size_of_image(mem, base).or_else(|| read_elf_size(mem, base))
+}
+
+/// The address span of a module: `[base, base + size)`, with the size from its
+/// header. Under Proton most PE sections are mapped anonymous, so path-based
+/// region filtering alone misses nearly all of the module; the PE span is what
+/// CE scans. Falls back to the path-matched region extent.
 pub(crate) fn module_span(
     mem: &MemoryAccess,
     maps: &[MemoryRegion],
@@ -105,7 +151,7 @@ pub(crate) fn module_span(
 ) -> EngineResult<(usize, usize)> {
     let info =
         find_module(maps, module).ok_or_else(|| EngineError::ModuleNotFound(module.to_string()))?;
-    let end = read_size_of_image(mem, info.base)
+    let end = read_module_size(mem, info.base)
         .map(|s| info.base.saturating_add(s))
         .unwrap_or(info.end);
     Ok((info.base, end))
@@ -134,6 +180,9 @@ pub(crate) fn scan_chunks(
 /// Every file-backed module mapped into the process, with `end` taken from
 /// [`module_span`] so PE sections that Proton maps anonymously count as part of
 /// their module. Pseudo-paths such as `[heap]` are not modules.
+///
+/// A file with no usable header may be mapped in several unrelated places, so it
+/// only counts up to the first gap. Otherwise it would claim everything between.
 pub(crate) fn loaded_modules(mem: &MemoryAccess, maps: &[MemoryRegion]) -> Vec<ModuleInfo> {
     let mut seen = HashSet::new();
     let mut modules = Vec::new();
@@ -146,15 +195,24 @@ pub(crate) fn loaded_modules(mem: &MemoryAccess, maps: &[MemoryRegion]) -> Vec<M
         if !seen.insert(name.to_ascii_lowercase()) {
             continue;
         }
-        if let (Some(mut info), Ok((base, end))) =
-            (find_module(maps, name), module_span(mem, maps, name))
-        {
-            info.base = base;
-            info.end = end;
+        if let Some(mut info) = find_module(maps, name) {
+            info.end = match read_module_size(mem, info.base) {
+                Some(size) => info.base.saturating_add(size),
+                None => first_gap(&info),
+            };
             modules.push(info);
         }
     }
     modules
+}
+
+/// End of the unbroken run of regions at the start of a module.
+fn first_gap(module: &ModuleInfo) -> usize {
+    let mut regions: Vec<_> = module.regions.iter().map(|r| (r.start, r.end)).collect();
+    regions.sort_unstable();
+    regions.into_iter().fold(module.base, |end, (start, next)| {
+        if start <= end { end.max(next) } else { end }
+    })
 }
 
 /// `region` clipped to `[lo, hi)`, or `None` when nothing is left to scan or the
@@ -469,6 +527,7 @@ mod scan_tests {
             writable: true,
             executable: false,
             private: true,
+            offset: 0,
             path: None,
         }
     }
@@ -726,6 +785,7 @@ mod live_tests {
                 writable: true,
                 executable: false,
                 private: true,
+                offset: 0,
                 path: None,
             }]
         }
@@ -736,6 +796,54 @@ mod live_tests {
             // SAFETY: `base` is the start of a live mapping of `SIZE` bytes.
             unsafe { libc::munmap(self.base, SIZE) };
         }
+    }
+
+    fn file_region(start: usize, end: usize, path: &str) -> MemoryRegion {
+        MemoryRegion {
+            start,
+            end,
+            readable: true,
+            writable: true,
+            executable: false,
+            private: true,
+            offset: 0,
+            path: Some(path.into()),
+        }
+    }
+
+    #[test]
+    fn a_native_library_ends_where_its_header_says() {
+        // This test binary, plus a second view of the same file far above it.
+        let pid = std::process::id() as i32;
+        let mem = MemoryAccess::new(pid);
+        let mut maps = crate::memory::regions::parse_maps(
+            &crate::process::procfs::read_maps_raw(pid).unwrap(),
+        );
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.to_str().unwrap();
+        let loaded = find_module(&maps, path).unwrap();
+        maps.push(file_region(0x7FFF_0000_0000, 0x7FFF_0000_1000, path));
+
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let modules = loaded_modules(&mem, &maps);
+        let found = modules.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(found.base, loaded.base);
+        assert!(found.end >= loaded.end, "{:X} < {:X}", found.end, loaded.end);
+        assert!(found.end - loaded.end < 0x100_0000, "{:X}", found.end);
+    }
+
+    #[test]
+    fn a_file_mapped_twice_does_not_claim_the_memory_between() {
+        let data = vec![0u8; 0x1000];
+        let start = data.as_ptr() as usize;
+        let maps = [
+            file_region(start, start + 0x800, "/game/font.ttf"),
+            file_region(start + 0x800, start + 0x1000, "/game/font.ttf"),
+            file_region(start + 0x10_0000, start + 0x10_1000, "/game/font.ttf"),
+        ];
+        let mem = MemoryAccess::new(std::process::id() as i32);
+        let modules = loaded_modules(&mem, &maps);
+        assert_eq!(modules[0].end, start + 0x1000);
     }
 
     #[test]

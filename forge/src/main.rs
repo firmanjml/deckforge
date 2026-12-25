@@ -98,6 +98,7 @@ fn main() {
         }
     }
 
+    state.shutdown_trainer();
     eprintln!("[deckforge-engine] exiting");
 }
 
@@ -540,6 +541,7 @@ mod live_tests {
             writable: true,
             executable: false,
             private: true,
+            offset: 0,
             path: None,
         }];
         scan_string(&MemoryAccess::new(std::process::id() as i32), &maps, needle, max)

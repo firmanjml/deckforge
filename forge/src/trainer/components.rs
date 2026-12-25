@@ -64,23 +64,26 @@ impl<'a> AaRunner<'a> {
     }
 
     /// Release one reference per required component; components that reach
-    /// zero references are de-initialized.
+    /// zero references are de-initialized unless stateless settings still use them.
     pub fn release_dependencies(&self, requires: &[String]) {
         for comp in requires {
             let count = self.session.lock().unwrap().component_remove_ref(comp);
-            if count == 0 {
+            let pinned = self.session.lock().unwrap().component_pinned(comp);
+            if count == 0 && !pinned {
                 self.deinit_component(comp);
             }
         }
     }
 
-    /// Initialize components without holding references (stateless cheats).
+    /// Stateless settings have no disable event. Keep their components until
+    /// trainer cleanup, even when the last toggle releases its reference.
     pub fn ensure_dependencies_now(&self, requires: &[String]) -> EngineResult<()> {
         for comp in requires {
             let initialized = self.session.lock().unwrap().component_initialized(comp);
             if !initialized {
                 self.init_component(comp)?;
             }
+            self.session.lock().unwrap().pin_component(comp);
         }
         Ok(())
     }
@@ -95,9 +98,7 @@ impl<'a> AaRunner<'a> {
             .bootstrap
             .iter()
             .find(|e| e.id() == comp_id)
-            .ok_or_else(|| {
-                EngineError::InvalidTrainer(format!("unknown component '{comp_id}'"))
-            })?;
+            .ok_or_else(|| EngineError::InvalidTrainer(format!("unknown component '{comp_id}'")))?;
         let file = entry.file().to_string();
         self.run(comp_id, &file, Section::Enable)?;
         self.session
@@ -203,10 +204,14 @@ mod tests {
         let session = Arc::new(Mutex::new(TrainerSession::new()));
 
         // Nothing initialized before first use.
-        assert!(!session.lock().unwrap().component_initialized("player_instance"));
+        assert!(!session
+            .lock()
+            .unwrap()
+            .component_initialized("player_instance"));
 
         let r = runner(&mem, Arc::clone(&session), &dir, &def);
-        r.ensure_dependencies(&["player_instance".to_string()]).unwrap();
+        r.ensure_dependencies(&["player_instance".to_string()])
+            .unwrap();
 
         let s = session.lock().unwrap();
         assert!(s.component_initialized("player_instance"));
@@ -233,7 +238,10 @@ mod tests {
 
         // Disabling the first cheat keeps the component alive.
         r.release_dependencies(&req);
-        assert!(session.lock().unwrap().component_initialized("player_instance"));
+        assert!(session
+            .lock()
+            .unwrap()
+            .component_initialized("player_instance"));
         assert!(session.lock().unwrap().symbol("playerInstance").is_some());
         assert!(mem.frees.borrow().is_empty());
 
@@ -266,7 +274,10 @@ mod tests {
         assert!(matches!(err, EngineError::AutoAssemblerError(_)));
         let s = session.lock().unwrap();
         assert!(!s.component_initialized("player_instance"));
-        assert_eq!(s.components.get("player_instance").map(|c| c.ref_count), None);
+        assert_eq!(
+            s.components.get("player_instance").map(|c| c.ref_count),
+            None
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -280,5 +291,45 @@ mod tests {
         let err = r.ensure_dependencies(&["nope".to_string()]).unwrap_err();
         assert!(matches!(err, EngineError::InvalidTrainer(_)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stateless_settings_survive_last_toggle_release_in_either_order() {
+        for settings_first in [true, false] {
+            let dir = setup_package(&[("scripts/common/player_instance.asm", COMPONENT_SCRIPT)]);
+            let mut mem = MockMemory::new(64);
+            mem.add_module("game.exe", 0x400000, 0x100000);
+            let def = def_with_component();
+            let session = Arc::new(Mutex::new(TrainerSession::new()));
+            let runner = runner(&mem, Arc::clone(&session), &dir, &def);
+            let requires = vec!["player_instance".to_string()];
+            if settings_first {
+                runner.ensure_dependencies_now(&requires).unwrap();
+            }
+            runner.ensure_dependencies(&requires).unwrap();
+            let address = session.lock().unwrap().symbol("playerInstance").unwrap();
+            mem.write_bytes(address, &2.5f32.to_le_bytes()).unwrap();
+            if !settings_first {
+                runner.ensure_dependencies_now(&requires).unwrap();
+            }
+            runner.release_dependencies(&requires);
+            {
+                let state = session.lock().unwrap();
+                assert!(state.component_initialized("player_instance"));
+                assert!(state.component_pinned("player_instance"));
+                assert_eq!(state.components["player_instance"].ref_count, 0);
+                assert_eq!(state.symbol("playerInstance"), Some(address));
+            }
+            assert!(mem.frees.borrow().is_empty());
+            assert_eq!(mem.read_bytes(address, 4).unwrap(), 2.5f32.to_le_bytes());
+            runner.deinit_component("player_instance");
+            assert!(!session
+                .lock()
+                .unwrap()
+                .component_initialized("player_instance"));
+            assert!(!session.lock().unwrap().component_pinned("player_instance"));
+            assert_eq!(mem.frees.borrow().len(), 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

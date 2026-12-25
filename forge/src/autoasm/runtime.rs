@@ -394,8 +394,9 @@ impl<'a> Executor<'a> {
     /// Sizing passes resolve unknown symbols to 0 (forward-referenced labels
     /// get concrete addresses in later passes); the final pass uses strict
     /// resolution so genuinely unknown symbols produce errors. The loop stops
-    /// when label addresses stabilize (near-form branches are fixed-size, so
-    /// this almost always converges in two passes).
+    /// when label addresses stabilize. Retain each previous pass's forward
+    /// labels: resolving them to zero again would size an absolute disp32
+    /// memory operand differently from its final RIP-relative encoding.
     fn assemble_blocks(
         &self,
         ctx: &ErrorCtx,
@@ -404,9 +405,9 @@ impl<'a> Executor<'a> {
     ) -> Result<Vec<Vec<u8>>, AaError> {
         let mut label_addrs: HashMap<String, u64> = HashMap::new();
         let mut prev: Option<HashMap<String, u64>> = None;
+        let mut converged = false;
 
         for _pass in 0..MAX_ASSEMBLY_PASSES {
-            label_addrs.clear();
             for block in blocks {
                 let mut offset = block.origin;
                 for item in &block.items {
@@ -435,9 +436,17 @@ impl<'a> Executor<'a> {
                 }
             }
             if prev.as_ref() == Some(&label_addrs) {
+                converged = true;
                 break;
             }
             prev = Some(label_addrs.clone());
+        }
+        if !converged {
+            return Err(ctx.err(
+                0,
+                "assembly layout",
+                format!("label addresses did not converge after {MAX_ASSEMBLY_PASSES} passes"),
+            ));
         }
 
         // Publish label addresses as local symbols so registersymbol() and
@@ -453,7 +462,15 @@ impl<'a> Executor<'a> {
             let mut offset = block.origin;
             for item in &block.items {
                 match &item.kind {
-                    ItemKind::LabelDef(_) => {}
+                    ItemKind::LabelDef(name) => {
+                        if label_addrs.get(name).copied() != Some(offset) {
+                            return Err(ctx.err(
+                                item.line,
+                                &item.text,
+                                format!("final instruction layout differs at label '{name}'"),
+                            ));
+                        }
+                    }
                     ItemKind::Asm => {
                         let lookup = self.make_lookup(symbols, &label_addrs);
                         let b = assemble::assemble_instr(
@@ -907,6 +924,103 @@ mod tests {
         mem
     }
 
+    #[test]
+    fn forward_labels_match_emitted_branch_targets_and_data() {
+        use iced_x86::{Decoder, DecoderOptions};
+        let dir = setup_package(&[(
+            "forward.asm",
+            r#"
+[ENABLE]
+alloc(code,1024)
+code:
+  je skip
+  mov eax,[value]
+  jmp done
+skip:
+  xor eax,eax
+done:
+  ret
+value:
+  dd 7
+registersymbol(skip)
+registersymbol(done)
+registersymbol(value)
+"#,
+        )]);
+        let mem = mock_game();
+        let session = Arc::new(Mutex::new(TrainerSession::new()));
+        let mut executor = make_executor(&mem, Arc::clone(&session), &dir);
+        executor
+            .run("forward", "forward.asm", Section::Enable)
+            .unwrap();
+        let bytes = mem.peek(ALLOC_BASE, 64);
+        let mut decoder = Decoder::with_ip(64, &bytes, ALLOC_BASE as u64, DecoderOptions::NONE);
+        let branch = decoder.decode();
+        let _ = decoder.decode(); // mov eax,[value]
+        let jump = decoder.decode();
+        let skip = decoder.decode();
+        let done = decoder.decode();
+        let state = session.lock().unwrap();
+        assert_eq!(branch.near_branch_target(), skip.ip());
+        assert_eq!(jump.near_branch_target(), done.ip());
+        assert_eq!(state.symbol("skip"), Some(skip.ip() as usize));
+        assert_eq!(state.symbol("done"), Some(done.ip() as usize));
+        let value = state.symbol("value").unwrap();
+        assert_eq!(value, decoder.ip() as usize);
+        assert_eq!(mem.peek(value, 4), 7u32.to_le_bytes());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forward_memory_labels_above_4g_match_final_instruction_layout() {
+        use iced_x86::{Decoder, DecoderOptions};
+        let mem = mock_game();
+        let session = Arc::new(Mutex::new(TrainerSession::new()));
+        let dir = std::path::Path::new(".");
+        let executor = make_executor(&mem, session, dir);
+        let ctx = source::error_ctx("generic", "forward", "forward.asm", Section::Enable);
+        let origin = 0x140200000;
+        let statements = [
+            ("mov edi,[value]", ItemKind::Asm),
+            ("je skip", ItemKind::Asm),
+            ("mov edi,[value]", ItemKind::Asm),
+            ("skip:", ItemKind::LabelDef("skip".into())),
+            ("xor edi,edi", ItemKind::Asm),
+            ("ret", ItemKind::Asm),
+            ("value:", ItemKind::LabelDef("value".into())),
+            ("dd 7", ItemKind::Data(DataWidth::Dword, vec!["7".into()])),
+        ];
+        let block = Block {
+            origin,
+            items: statements
+                .into_iter()
+                .enumerate()
+                .map(|(line, (text, kind))| Item {
+                    kind,
+                    file: "forward.asm".into(),
+                    line: line as u32 + 1,
+                    text: text.into(),
+                })
+                .collect(),
+        };
+        let mut symbols = HashMap::new();
+        let output = executor
+            .assemble_blocks(&ctx, &[block], &mut symbols)
+            .unwrap();
+        let mut decoder = Decoder::with_ip(64, &output[0], origin, DecoderOptions::NONE);
+        let first_load = decoder.decode();
+        let branch = decoder.decode();
+        let second_load = decoder.decode();
+        let skip = decoder.decode();
+        let ret = decoder.decode();
+        assert_eq!(branch.near_branch_target(), skip.ip());
+        assert_eq!(symbols["skip"], skip.ip());
+        assert_eq!(symbols["value"], ret.next_ip());
+        assert_eq!(first_load.ip_rel_memory_address(), symbols["value"]);
+        assert_eq!(second_load.ip_rel_memory_address(), symbols["value"]);
+        assert_eq!(&output[0][decoder.position()..], &7u32.to_le_bytes());
+    }
+
     const EXAMPLE_SCRIPT: &str = r#"
 [ENABLE]
 
@@ -1060,10 +1174,7 @@ registersymbol(INJECT)
 "#;
         let dir = setup_package(&[("scripts/x.asm", script)]);
         let mem = mock_game();
-        mem.plant(
-            0x402000,
-            &[0xF3, 0x0F, 0x11, 0x83, 0xAA, 0xBB, 0xCC, 0xDD],
-        );
+        mem.plant(0x402000, &[0xF3, 0x0F, 0x11, 0x83, 0xAA, 0xBB, 0xCC, 0xDD]);
         let session = Arc::new(Mutex::new(TrainerSession::new()));
         let mut ex = make_executor(&mem, Arc::clone(&session), &dir);
 

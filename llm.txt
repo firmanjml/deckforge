@@ -492,6 +492,8 @@ Bootstrap requirements:
 - The component .asm contains [ENABLE] and [DISABLE].
 - Register symbols that dependent Lua resolvers need.
 - Components are initialized lazily and reference-counted.
+- Stateless value/resolver use pins its required components until trainer cleanup,
+  so disabling the last toggle does not discard live numeric settings.
 - A symbol/allocation has owner claims; one script must not destroy another
   owner's still-live resource.
 

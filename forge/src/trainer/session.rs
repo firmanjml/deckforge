@@ -14,7 +14,8 @@
 //! owner only removes that owner; the entry survives while other owners
 //! remain, so a shared symbol is never yanked from under another active
 //! cheat. Components are initialized lazily on first `requires` use and torn
-//! down when the last dependent cheat disables.
+//! down when the last dependent cheat disables, unless stateless settings pin
+//! them until trainer cleanup.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,6 +38,8 @@ pub struct AllocEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ComponentState {
     pub initialized: bool,
+    /// Stateless value/resolver use keeps the component until trainer cleanup.
+    pub pinned: bool,
     /// Number of currently enabled cheats requiring this component.
     pub ref_count: u32,
 }
@@ -151,11 +154,26 @@ impl TrainerSession {
     }
 
     pub fn mark_component_initialized(&mut self, id: &str) {
-        self.components.entry(id.to_string()).or_default().initialized = true;
+        self.components
+            .entry(id.to_string())
+            .or_default()
+            .initialized = true;
     }
 
     pub fn mark_component_deinitialized(&mut self, id: &str) {
-        self.components.entry(id.to_string()).or_default().initialized = false;
+        let component = self.components.entry(id.to_string()).or_default();
+        component.initialized = false;
+        component.pinned = false;
+    }
+
+    pub fn pin_component(&mut self, id: &str) {
+        self.components.entry(id.to_string()).or_default().pinned = true;
+    }
+
+    pub fn component_pinned(&self, id: &str) -> bool {
+        self.components
+            .get(id)
+            .is_some_and(|component| component.pinned)
     }
 
     /// Add one dependent cheat; returns the new ref count.
@@ -219,7 +237,10 @@ mod tests {
         assert_eq!(s.remove_allocation("newmem", "cheat_a"), None);
         assert_eq!(s.allocation("newmem"), Some(0x7000));
         // Last owner: free it.
-        assert_eq!(s.remove_allocation("newmem", "cheat_b"), Some((0x7000, 1024)));
+        assert_eq!(
+            s.remove_allocation("newmem", "cheat_b"),
+            Some((0x7000, 1024))
+        );
         assert_eq!(s.allocation("newmem"), None);
     }
 

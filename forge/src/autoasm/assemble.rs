@@ -10,8 +10,8 @@
 //! gap is visible and easy to extend.
 //!
 //! Labels/symbols are *not* resolved here: the caller passes a lookup
-//! function, and all branch targets are assembled as absolute addresses
-//! (near rel32 form — deterministic 5/6-byte encodings, CE parity).
+//! function, and branch operands name absolute target addresses. The encoder
+//! chooses short or near branches, so the runtime must converge their layout.
 
 use iced_x86::code_asm::*;
 use iced_x86::{IcedError, Register};

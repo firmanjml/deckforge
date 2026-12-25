@@ -1015,6 +1015,7 @@ mod live_tests {
                 writable: true,
                 executable: false,
                 private: true,
+                offset: 0,
                 path: Some("/games/game.exe".to_string()),
             }]
         }
@@ -1100,6 +1101,7 @@ mod live_tests {
                 writable: readable,
                 executable: false,
                 private: true,
+                offset: 0,
                 path: Some("/games/game.exe".to_string()),
             }
         }
@@ -1146,6 +1148,7 @@ mod live_tests {
             writable: false,
             executable: false,
             private: true,
+            offset: 0,
             path: None,
         }])
     }

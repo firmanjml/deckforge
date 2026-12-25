@@ -50,6 +50,15 @@ impl PatchRuntime {
 
     /// Restore the original bytes saved at enable time.
     pub fn disable(&mut self, mem: &MemoryAccess, cheat_id: &str) -> EngineResult<()> {
+        self.disable_with(cheat_id, |addr, bytes| mem.write_bytes(addr, bytes))
+    }
+
+    /// Shared restoration path for explicit disable and trainer cleanup.
+    pub(crate) fn disable_with(
+        &mut self,
+        cheat_id: &str,
+        write: impl FnOnce(usize, &[u8]) -> EngineResult<()>,
+    ) -> EngineResult<()> {
         if !self.enabled {
             return Err(EngineError::CheatNotEnabled(cheat_id.to_string()));
         }
@@ -58,9 +67,10 @@ impl PatchRuntime {
             .ok_or_else(|| EngineError::CheatNotEnabled(cheat_id.to_string()))?;
         let orig = self
             .original_bytes
-            .take()
+            .as_ref()
             .ok_or_else(|| EngineError::CheatNotEnabled(cheat_id.to_string()))?;
-        mem.write_bytes(addr, &orig)?;
+        write(addr, orig)?;
+        self.original_bytes = None;
         self.enabled = false;
         self.resolved_address = None;
         Ok(())
@@ -71,5 +81,34 @@ impl PatchRuntime {
         self.enabled = false;
         self.resolved_address = None;
         self.original_bytes = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_restore_retains_original_bytes_for_retry() {
+        let mut patch = PatchRuntime {
+            enabled: true,
+            resolved_address: Some(0x1000),
+            original_bytes: Some(vec![0x89, 0x43]),
+        };
+        let result = patch.disable_with("test", |_, _| {
+            Err(EngineError::MemoryWriteFailed("temporary failure".into()))
+        });
+        assert!(result.is_err());
+        assert!(patch.enabled);
+        assert_eq!(patch.original_bytes, Some(vec![0x89, 0x43]));
+        patch
+            .disable_with("test", |addr, bytes| {
+                assert_eq!(addr, 0x1000);
+                assert_eq!(bytes, &[0x89, 0x43]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!patch.enabled);
+        assert!(patch.original_bytes.is_none());
     }
 }

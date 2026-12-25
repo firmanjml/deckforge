@@ -181,6 +181,7 @@ mod tests {
             writable: false,
             executable: true,
             private: true,
+            offset: 0,
             path: Some("Game.exe".into()),
         }];
         let mem = MemoryAccess::new(0);

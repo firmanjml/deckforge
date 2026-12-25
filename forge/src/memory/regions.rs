@@ -15,6 +15,8 @@ pub struct MemoryRegion {
     pub writable: bool,
     pub executable: bool,
     pub private: bool,
+    /// Where this mapping starts in its file.
+    pub offset: u64,
     pub path: Option<String>,
 }
 
@@ -64,7 +66,8 @@ fn parse_line(line: &str) -> Option<MemoryRegion> {
     }
     let range = head[0];
     let perms = head[1];
-    // head[2] = offset, head[3] = dev, head[4] = inode (validated by count)
+    let offset = u64::from_str_radix(head[2], 16).ok()?;
+    // head[3] = dev, head[4] = inode (validated by count)
 
     let (start_s, end_s) = range.split_once('-')?;
     let start = usize::from_str_radix(start_s, 16).ok()?;
@@ -92,6 +95,7 @@ fn parse_line(line: &str) -> Option<MemoryRegion> {
         writable,
         executable,
         private,
+        offset,
         path,
     })
 }
@@ -147,11 +151,20 @@ pub fn is_scannable(region: &MemoryRegion) -> bool {
 }
 
 /// All regions belonging to a module.
+///
+/// Wine can also map a piece from the middle of a library file at a lower
+/// address than the loaded library. A loaded module starts with its file header
+/// (offset 0), so anything below the first such mapping is left out.
 pub fn module_regions<'a>(regions: &'a [MemoryRegion], module: &str) -> Vec<&'a MemoryRegion> {
-    regions
+    let mut found: Vec<&MemoryRegion> = regions
         .iter()
         .filter(|r| r.path.as_deref().is_some_and(|p| path_matches(p, module)))
-        .collect()
+        .collect();
+    let header = found.iter().filter(|r| r.offset == 0).map(|r| r.start).min();
+    if let Some(base) = header {
+        found.retain(|r| r.start >= base);
+    }
+    found
 }
 
 /// Lowest start address of a module (its base).
@@ -282,6 +295,25 @@ mod tests {
     fn module_base_is_lowest_address() {
         let regions = parse_maps(SAMPLE_MAPS);
         assert_eq!(module_base(&regions, "ExampleGame.exe"), Some(0x00400000));
+    }
+
+    #[test]
+    fn module_starts_at_its_file_header() {
+        // As under Proton: a stray view of the file, then the loaded library.
+        let regions = parse_maps(
+            "4f60000-4f70000 r--p 000a0000 fd:00 7 /wine/ntdll.so\n\
+             7f0f4ce00000-7f0f4ce10000 r--p 00000000 fd:00 7 /wine/ntdll.so\n\
+             7f0f4ce10000-7f0f4ce80000 r-xp 00010000 fd:00 7 /wine/ntdll.so\n",
+        );
+        let info = find_module(&regions, "ntdll.so").expect("module should exist");
+        assert_eq!((info.base, info.end), (0x7f0f_4ce0_0000, 0x7f0f_4ce8_0000));
+        assert_eq!(module_base(&regions, "ntdll.so"), Some(info.base));
+    }
+
+    #[test]
+    fn module_without_a_mapped_header_starts_at_its_lowest_region() {
+        let regions = parse_maps("5000-6000 r--p 00001000 fd:00 7 /opt/game/a.dll\n");
+        assert_eq!(module_base(&regions, "a.dll"), Some(0x5000));
     }
 
     #[test]
