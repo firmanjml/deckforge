@@ -25,10 +25,16 @@
 //! `require`, or `debug`. All game interaction goes through the `trainer.*`
 //! API below, bound to the engine's validated memory layer. `print` is
 //! redirected to stderr (stdout is the JSON protocol).
+//!
+//! A resolve that runs longer than [`RUN_LIMIT`] is stopped with an error, so a
+//! script that never returns cannot hang the engine. The limit is checked
+//! between Lua instructions and on `trainer.*` calls, so one long call, such as
+//! a scan, still finishes first.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use mlua::{Lua, LuaOptions, StdLib, Value, Variadic};
+use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, Variadic, VmState};
 
 use crate::error::{EngineError, EngineResult};
 use crate::memory::ops::{
@@ -42,7 +48,13 @@ const MAX_SCAN_RESULTS: usize = 4096;
 /// Cap for disasm_targets window.
 const MAX_DISASM_BYTES: usize = 0x4000;
 /// Resolves at least this slow are logged, to make slow discovery visible.
-const SLOW_RESOLVE: std::time::Duration = std::time::Duration::from_millis(250);
+const SLOW_RESOLVE: Duration = Duration::from_millis(250);
+/// Longest time one resolve may take, including booting the VM. Discovery in a
+/// large game can be slow, and it keeps its results for the next resolve, so
+/// this is well above the time Relay waits for a response.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
+/// How many Lua instructions run between checks of [`RUN_LIMIT`].
+const CHECK_INTERVAL: u32 = 10_000;
 
 /// Shared handle to a trainer's script engine (main thread + freeze manager).
 pub type ScriptEngineHandle = Arc<Mutex<ScriptEngine>>;
@@ -66,6 +78,7 @@ pub struct ScriptEngine {
     setup_scripts: Vec<String>,
     /// Trainer-session symbols for `trainer.symbol()`.
     session: Arc<Mutex<crate::trainer::session::TrainerSession>>,
+    run_limit: Duration,
 }
 
 struct Vm {
@@ -84,6 +97,17 @@ struct Ctx {
     /// Pointer size of the attached process, read once from its PE header.
     pointer_size: Option<usize>,
     session: Arc<Mutex<crate::trainer::session::TrainerSession>>,
+    /// When the current resolve has to stop.
+    deadline: Instant,
+}
+
+impl Ctx {
+    fn check_time(&self) -> mlua::Result<()> {
+        if Instant::now() < self.deadline {
+            return Ok(());
+        }
+        Err(mlua::Error::external("script took too long and was stopped"))
+    }
 }
 
 type SharedCtx = Arc<Mutex<Ctx>>;
@@ -101,6 +125,7 @@ impl ScriptEngine {
             setup,
             setup_scripts,
             session,
+            run_limit: RUN_LIMIT,
         }
     }
 
@@ -117,10 +142,13 @@ impl ScriptEngine {
         maps: &[MemoryRegion],
         code: &str,
     ) -> EngineResult<usize> {
-        self.ensure_vm()?;
+        let started = Instant::now();
+        let deadline = started + self.run_limit;
+        self.ensure_vm(deadline)?;
         let vm = self.vm.as_mut().unwrap();
         {
             let mut ctx = vm.ctx.lock().unwrap();
+            ctx.deadline = deadline;
             if ctx.pid != mem.pid {
                 ctx.pointer_size = None;
             }
@@ -128,8 +156,8 @@ impl ScriptEngine {
             ctx.maps = Arc::new(maps.to_vec());
             ctx.readable = Arc::new(ReadableRanges::new(maps));
         }
-        let started = std::time::Instant::now();
-        let result = vm.lua.load(code).set_name("resolver").eval::<Value>();
+        let result = enforce_deadline(&vm.lua, &vm.ctx, CHECK_INTERVAL)
+            .and_then(|()| vm.lua.load(code).set_name("resolver").eval::<Value>());
         let elapsed = started.elapsed();
         if elapsed >= SLOW_RESOLVE {
             eprintln!("[forge] script resolve took {} ms", elapsed.as_millis());
@@ -144,7 +172,7 @@ impl ScriptEngine {
         }
     }
 
-    fn ensure_vm(&mut self) -> EngineResult<()> {
+    fn ensure_vm(&mut self, deadline: Instant) -> EngineResult<()> {
         if self.vm.is_some() {
             return Ok(());
         }
@@ -155,10 +183,12 @@ impl ScriptEngine {
             readable: Arc::default(),
             pointer_size: None,
             session: Arc::clone(&self.session),
+            deadline,
         }));
         let lua = create_sandboxed_lua()
             .map_err(|e| EngineError::ScriptError(format!("failed to create Lua VM: {e}")))?;
         register_trainer_api(&lua, Arc::clone(&ctx))
+            .and_then(|()| enforce_deadline(&lua, &ctx, CHECK_INTERVAL))
             .map_err(|e| EngineError::ScriptError(format!("failed to register trainer API: {e}")))?;
         if let Some(setup) = &self.setup {
             lua.load(setup.as_str())
@@ -206,6 +236,22 @@ fn create_sandboxed_lua() -> mlua::Result<Lua> {
     Ok(lua)
 }
 
+/// Stop the running script with an error once `ctx.deadline` has passed. Checked
+/// every `interval` instructions, in coroutines too.
+fn enforce_deadline(lua: &Lua, ctx: &SharedCtx, interval: u32) -> mlua::Result<()> {
+    let ctx = Arc::clone(ctx);
+    let triggers = HookTriggers::new().every_nth_instruction(interval);
+    lua.set_global_hook(triggers, move |lua, _| {
+        let in_time = ctx.lock().unwrap().check_time();
+        // The script can catch the error with `pcall`, so from now on raise it
+        // on every instruction.
+        if in_time.is_err() && interval > 1 {
+            enforce_deadline(lua, &ctx, 1)?;
+        }
+        in_time.map(|()| VmState::Continue)
+    })
+}
+
 fn fmt_lua_value(v: &Value) -> String {
     match v {
         Value::Nil => "nil".into(),
@@ -225,15 +271,18 @@ fn lua_err(e: EngineError) -> mlua::Error {
     mlua::Error::external(e)
 }
 
-/// Memory accessor for the attached process.
-fn memory(ctx: &SharedCtx) -> MemoryAccess {
-    MemoryAccess::new(ctx.lock().unwrap().pid)
+/// Memory accessor for the attached process. An error once time is up.
+fn memory(ctx: &SharedCtx) -> mlua::Result<MemoryAccess> {
+    let g = ctx.lock().unwrap();
+    g.check_time()?;
+    Ok(MemoryAccess::new(g.pid))
 }
 
-/// `(mem, maps)` snapshot from the shared context.
-fn snapshot(ctx: &SharedCtx) -> (MemoryAccess, Arc<Vec<MemoryRegion>>) {
+/// `(mem, maps)` snapshot from the shared context. An error once time is up.
+fn snapshot(ctx: &SharedCtx) -> mlua::Result<(MemoryAccess, Arc<Vec<MemoryRegion>>)> {
     let g = ctx.lock().unwrap();
-    (MemoryAccess::new(g.pid), Arc::clone(&g.maps))
+    g.check_time()?;
+    Ok((MemoryAccess::new(g.pid), Arc::clone(&g.maps)))
 }
 
 // ---------------------------------------------------------------------------
@@ -247,7 +296,7 @@ macro_rules! reg_value_api {
             $rname,
             $lua.create_function(move |_, addr: i64| {
                 let addr = to_addr(addr)?;
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 mem.$rmethod(addr).map_err(lua_err)
             })?,
         )?;
@@ -256,7 +305,7 @@ macro_rules! reg_value_api {
             $wname,
             $lua.create_function(move |_, (addr, v): (i64, $ty)| {
                 let addr = to_addr(addr)?;
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 mem.$wmethod(addr, v).map_err(lua_err)
             })?,
         )?;
@@ -288,7 +337,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "read_bytes",
             lua.create_function(move |lua, (addr, len): (i64, usize)| {
                 let addr = to_addr(addr)?;
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 let bytes = mem.read_bytes(addr, len).map_err(lua_err)?;
                 lua.create_sequence_from(bytes)
             })?,
@@ -302,7 +351,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
                 if len > 64 * 1024 * 1024 {
                     return Err(mlua::Error::external("read_block length capped at 64 MiB"));
                 }
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 let bytes = mem.read_bytes(addr, len).map_err(lua_err)?;
                 Ok(Value::String(lua.create_string(&bytes)?))
             })?,
@@ -313,7 +362,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             lua.create_function(move |_, (addr, bytes): (i64, mlua::Table)| {
                 let addr = to_addr(addr)?;
                 let data: Vec<u8> = bytes.sequence_values::<u8>().collect::<mlua::Result<_>>()?;
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 mem.write_bytes(addr, &data).map_err(lua_err)
             })?,
         )?;
@@ -336,7 +385,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "read_pointer",
             lua.create_function(move |_, addr: i64| {
                 let addr = to_addr(addr)?;
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 match pointer_size(&c)? {
                     8 => mem.read_u64(addr).map(|v| v as i64).map_err(lua_err),
                     _ => mem.read_u32(addr).map(|v| v as i64).map_err(lua_err),
@@ -353,7 +402,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             lua.create_function(move |lua, (addr, max_len): (i64, Option<usize>)| {
                 let addr = to_addr(addr)?;
                 let max = max_len.unwrap_or(128).min(4096);
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 let bytes = mem.read_bytes(addr, max).map_err(lua_err)?;
                 let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
                 if end == 0 {
@@ -370,7 +419,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
         t.set(
             "find_module",
             lua.create_function(move |lua, name: String| {
-                let (_, maps) = snapshot(&c);
+                let (_, maps) = snapshot(&c)?;
                 match crate::memory::find_module(&maps, &name) {
                     Some(info) => {
                         let out = lua.create_table()?;
@@ -389,7 +438,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "region_of",
             lua.create_function(move |lua, addr: i64| {
                 let addr = to_addr(addr)?;
-                let (_, maps) = snapshot(&c);
+                let (_, maps) = snapshot(&c)?;
                 match maps.iter().find(|m| addr >= m.start && addr < m.end) {
                     Some(m) => {
                         let out = lua.create_table()?;
@@ -411,7 +460,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
         t.set(
             "regions",
             lua.create_function(move |lua, ()| {
-                let (_, maps) = snapshot(&c);
+                let (_, maps) = snapshot(&c)?;
                 let out = lua.create_table()?;
                 for (i, m) in maps.iter().enumerate() {
                     let r = lua.create_table()?;
@@ -436,7 +485,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
         t.set(
             "scan_signature",
             lua.create_function(move |_, (module, pattern, offset): (String, String, Option<i64>)| {
-                let (mem, maps) = snapshot(&c);
+                let (mem, maps) = snapshot(&c)?;
                 let off = offset.map(to_addr).transpose()?;
                 crate::resolver::signature::resolve(&mem, &maps, &module, &pattern, off)
                     .map(|a| a as i64)
@@ -449,7 +498,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "scan_signature_all",
             lua.create_function(
                 move |lua, (module, pattern): (String, String)| {
-                    let (mem, maps) = snapshot(&c);
+                    let (mem, maps) = snapshot(&c)?;
                     let pat = crate::resolver::signature::parse_pattern(&pattern)
                         .map_err(lua_err)?;
                     // Scan the module's whole PE span (Proton maps most
@@ -492,7 +541,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "resolve_pointer",
             lua.create_function(
                 move |_, (module, offset, offsets): (String, i64, Option<Vec<i64>>)| {
-                    let (mem, maps) = snapshot(&c);
+                    let (mem, maps) = snapshot(&c)?;
                     let to_hex = |v: i64| -> mlua::Result<crate::resolver::HexValue> {
                         let v = u64::try_from(v).map_err(|_| {
                             mlua::Error::external(format!("invalid offset {v}"))
@@ -522,7 +571,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
         t.set(
             "scan_string",
             lua.create_function(move |lua, (needle, module): (mlua::LuaString, Option<String>)| {
-                let (mem, maps) = snapshot(&c);
+                let (mem, maps) = snapshot(&c)?;
                 let hits = scan_for_bytes(
                     &mem,
                     &maps,
@@ -545,7 +594,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             lua.create_function(
                 move |lua, (addr, module, writable): (i64, Option<String>, Option<bool>)| {
                     let addr = to_addr(addr)?;
-                    let (mem, maps) = snapshot(&c);
+                    let (mem, maps) = snapshot(&c)?;
                     let ps = pointer_size(&c)?;
                     let needle = if ps == 8 {
                         (addr as u64).to_ne_bytes().to_vec()
@@ -577,7 +626,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             lua.create_function(move |lua, (addr, size): (i64, Option<usize>)| {
                 let addr = to_addr(addr)?;
                 let size = size.unwrap_or(0x200).min(MAX_DISASM_BYTES);
-                let mem = memory(&c);
+                let mem = memory(&c)?;
                 let bitness = if pointer_size(&c)? == 8 { 64 } else { 32 };
                 let bytes = mem.read_bytes(addr, size).map_err(lua_err)?;
                 let d = crate::memory::disasm::IcedDisassembler::new(bitness);
@@ -601,7 +650,7 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             "rtti_class_name",
             lua.create_function(move |lua, addr: i64| {
                 let addr = to_addr(addr)?;
-                let (mem, maps) = snapshot(&c);
+                let (mem, maps) = snapshot(&c)?;
                 let readable = Arc::clone(&c.lock().unwrap().readable);
                 let is64 = pointer_size(&c)? == 8;
                 match rtti_class_name(&mem, &maps, &readable, addr, is64) {
@@ -627,11 +676,14 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
             lua.create_function(move |_, ()| Ok(c.lock().unwrap().module.clone()))?,
         )?;
 
+        let c = Arc::clone(&ctx);
         t.set(
             "sleep",
-            lua.create_function(|_, ms: u64| {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                Ok(())
+            lua.create_function(move |_, ms: u64| {
+                let deadline = c.lock().unwrap().deadline;
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(ms).min(left));
+                c.lock().unwrap().check_time()
             })?,
         )?;
 
@@ -898,6 +950,39 @@ mod tests {
         let err = e.resolve(&mem(), &[], "error('boom')").unwrap_err();
         assert!(matches!(err, EngineError::ScriptError(_)));
         assert!(err.message().contains("boom"));
+    }
+
+    #[test]
+    fn a_script_that_never_returns_is_stopped() {
+        for code in [
+            "while true do end",
+            "while true do pcall(function() while true do end end) end",
+            "while true do pcall(trainer.read_i32, 0x1000) end",
+            "while true do trainer.sleep(1) end",
+            "trainer.sleep(math.maxinteger)",
+            "coroutine.wrap(function() while true do end end)()",
+            "coroutine.wrap(function() while true do pcall(function() while true do end end) end end)()",
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+        ] {
+            let mut e = engine(None);
+            e.run_limit = Duration::from_millis(100);
+            let started = Instant::now();
+            let err = e.resolve(&mem(), &[], code).unwrap_err();
+            assert!(err.message().contains("took too long"), "{code}: {}", err.message());
+            assert!(started.elapsed() < Duration::from_secs(5), "{code}");
+            // The next resolve gets its own time, in the same VM.
+            e.run_limit = RUN_LIMIT;
+            let count = "local n = 0 for _ = 1, 100000 do n = n + 1 end return n";
+            assert_eq!(e.resolve(&mem(), &[], count).unwrap(), 100_000, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_setup_script_that_never_returns_is_stopped() {
+        let mut e = engine(Some("while true do end"));
+        e.run_limit = Duration::from_millis(100);
+        let err = e.resolve(&mem(), &[], "return 1").unwrap_err();
+        assert!(err.message().contains("took too long"), "{}", err.message());
     }
 
     #[test]

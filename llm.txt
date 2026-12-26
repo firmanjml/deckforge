@@ -558,6 +558,8 @@ Available trainer API:
 Sandbox restrictions:
 
 - No os, io, package, require, debug, load, loadstring, or dofile.
+- One resolve may run for 30 seconds, including setup files on a fresh VM. Then
+  it stops with an error, so do not wait in a loop for the game to be ready.
 - No filesystem, network, shell, process, or native-library access.
 - print and trainer.log go to Forge stderr, never stdout.
 - Failed memory calls raise structured Lua/engine errors.
