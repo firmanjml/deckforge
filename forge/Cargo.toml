@@ -1,6 +1,6 @@
 [package]
 name = "deckforge-engine"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "DeckForge Rust trainer/memory engine (forge)."
 license = "GPL-3.0-or-later"

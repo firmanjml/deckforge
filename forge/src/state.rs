@@ -10,7 +10,7 @@ use crate::protocol::{
 use crate::store::Store;
 use crate::trainer::{self, TrainerRuntime};
 
-pub const ENGINE_VERSION: &str = "0.1.2";
+pub const ENGINE_VERSION: &str = "0.1.3";
 
 pub struct EngineState {
     pub process: Option<GameProcess>,
