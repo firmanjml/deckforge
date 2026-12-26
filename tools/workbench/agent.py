@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 # The PC pings every few seconds. Silence means it slept or lost the network.
 IDLE_LIMIT = 30
@@ -45,6 +46,37 @@ def notify(text):
             s.sendto(text.encode("utf-8", "replace")[:4096], NOTICES)
     except OSError:
         pass  # A notification must never get in the way of a cheat.
+
+
+def leave_session():
+    """Move this process into its own systemd scope. Needs no sudo.
+
+    SteamOS ends every process of an SSH session when its connection closes,
+    which would stop the engine while it is still turning cheats off.
+    """
+    unit = "deckforge-workbench-%d.scope" % os.getpid()
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        subprocess.run(
+            ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+             unit, "fail",
+             "2", "PIDs", "au", "1", str(os.getpid()), "CollectMode", "s", "inactive-or-failed",
+             "0"],
+            check=True, timeout=5, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        # The move finishes after the call returns. An engine started before
+        # that would stay behind in the session.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with open("/proc/self/cgroup") as f:
+                if unit in f.read():
+                    return
+            time.sleep(0.01)
+    except (OSError, subprocess.SubprocessError):
+        pass  # No systemd user manager. Everything else still works.
 
 
 def failure(code, message):
@@ -252,6 +284,7 @@ def main(engine_path):
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    leave_session()
 
     agent = Agent(engine_path)
     inbox = queue.Queue()
@@ -277,6 +310,7 @@ def main(engine_path):
                 reply = failure("AGENT_ERROR", "%s: %s" % (type(e).__name__, e))
             emit({"id": message["id"], "reply": reply})
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Let the cleanup finish.
         agent.close()
 
 

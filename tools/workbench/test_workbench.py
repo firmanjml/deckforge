@@ -317,6 +317,65 @@ back:
 """
 
 
+def has_user_systemd():
+    if sys.platform != "linux" or not shutil.which("systemd-run"):
+        return False
+    return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "true"],
+                          stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+
+
+# An engine with one cheat on, which takes a while to clean up.
+SLOW_ENGINE = """#!/usr/bin/env python3
+import json, os, sys, time
+trainers = os.environ["DECKFORGE_TRAINER_DIR"]
+def log(text):
+    with open(os.environ["SLOW_ENGINE_LOG"], "a") as f:
+        f.write(text + "\\n")
+log(trainers)
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["command"]
+    data = None
+    if command == "get_status":
+        data = {"game": {"appId": 42}}
+    elif command == "get_trainer":
+        data = {"cheats": [{"id": "ammo", "name": "Ammo", "enabled": True}]}
+    elif command in ("disable_cheat", "reload_trainer"):
+        time.sleep(0.5)
+        log(command)
+    print(json.dumps({"id": request["id"], "ok": True, "data": data}), flush=True)
+    if command == "shutdown":
+        break
+"""
+
+
+@unittest.skipUnless(has_user_systemd(), "needs a systemd user manager")
+class SessionEndTests(unittest.TestCase):
+    def test_cleanup_finishes_when_the_ssh_session_is_ended(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        engine, log = os.path.join(folder, "engine"), os.path.join(folder, "log")
+        with open(engine, "w") as f:
+            f.write(SLOW_ENGINE)
+        os.chmod(engine, 0o755)
+        # SteamOS gives each SSH session a scope, and stops it on disconnect.
+        session = "deckforge-test-%d.scope" % os.getpid()
+        with unittest.mock.patch.dict(os.environ, SLOW_ENGINE_LOG=log):
+            link = Link(["systemd-run", "--user", "--scope", "--quiet", "--unit", session,
+                         *local_command()], engine)
+        self.addCleanup(link._proc.stdout.close)
+        self.addCleanup(link.close)
+        link.request("engine", request={"command": "get_status"})
+
+        link._proc.stdin.close()
+        subprocess.run(["systemctl", "--user", "stop", session], capture_output=True)
+        link._proc.wait(timeout=10)
+        with open(log) as f:
+            trainers, *finished = f.read().splitlines()
+        self.assertEqual(finished, ["disable_cheat", "reload_trainer"])
+        self.assertFalse(os.path.exists(trainers))
+
+
 @unittest.skipUnless(LIVE, "needs Linux, gcc and a built engine")
 class LiveTests(unittest.TestCase):
     @classmethod
