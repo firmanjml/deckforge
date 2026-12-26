@@ -31,14 +31,12 @@ use std::sync::{Arc, Mutex};
 use mlua::{Lua, LuaOptions, StdLib, Value, Variadic};
 
 use crate::error::{EngineError, EngineResult};
-use crate::memory::ops::{find_bytes, module_span, scan_bounds, scan_chunks, MAX_SCAN_REGION};
+use crate::memory::ops::{
+    find_bytes, module_span, scan_bounds, scan_chunks, MAX_PROCESS_SCAN_REGION, MAX_SCAN_REGION,
+};
 use crate::memory::regions::ReadableRanges;
 use crate::memory::{MemoryAccess, MemoryRegion};
 
-/// Largest single region a scan of the whole process will read. Such a scan
-/// blocks the engine, so it leaves out huge reservations, like the value scanner
-/// does. Scans of one module are bounded by its span and use [`MAX_SCAN_REGION`].
-const MAX_PROCESS_SCAN_REGION: usize = 1024 * 1024 * 1024;
 /// Result cap for scan_signature_all / scan_string / scan_pointers_to.
 const MAX_SCAN_RESULTS: usize = 4096;
 /// Cap for disasm_targets window.
@@ -523,12 +521,12 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
         let c = Arc::clone(&ctx);
         t.set(
             "scan_string",
-            lua.create_function(move |lua, (needle, module): (String, Option<String>)| {
+            lua.create_function(move |lua, (needle, module): (mlua::LuaString, Option<String>)| {
                 let (mem, maps) = snapshot(&c);
                 let hits = scan_for_bytes(
                     &mem,
                     &maps,
-                    needle.as_bytes(),
+                    &needle.as_bytes(),
                     module.as_deref(),
                     false,
                 )?;
@@ -1418,6 +1416,14 @@ mod live_tests {
         let mut t = Target::new();
         t.plant(SCAN_CHUNK - 3, b"chunk-straddler");
         assert_eq!(t.lua("return #trainer.scan_string('chunk-straddler')"), 1);
+    }
+
+    #[test]
+    fn scan_string_accepts_bytes_that_are_not_utf8() {
+        let mut t = Target::new();
+        let addr = t.plant(0x200, &NEEDLE);
+        let needle = r"'\xDE\xC0\xAD\x0B\x13\x37\xBE\xEF'";
+        assert_eq!(t.lua(&only_hit(&format!("trainer.scan_string({needle})"))), addr);
     }
 
     #[test]

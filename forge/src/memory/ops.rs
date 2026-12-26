@@ -24,6 +24,10 @@ pub const MAX_AOB_RESULTS: usize = 4096;
 /// (measured in a dev container, not on a Deck: 5 GiB/s and 2 MiB of page tables
 /// per GiB).
 pub(crate) const MAX_SCAN_REGION: usize = 16 * 1024 * 1024 * 1024;
+/// Largest single region a scan of the whole process will read. Such a scan
+/// blocks the engine, so it leaves out huge reservations, like the value scanner
+/// does. Scans of one module are bounded by its span and use [`MAX_SCAN_REGION`].
+pub(crate) const MAX_PROCESS_SCAN_REGION: usize = 1024 * 1024 * 1024;
 /// Scan chunk size.
 pub(crate) const SCAN_CHUNK: usize = 4 * 1024 * 1024;
 
