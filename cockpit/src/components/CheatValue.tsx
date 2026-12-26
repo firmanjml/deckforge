@@ -14,8 +14,9 @@ export function CheatValue({ cheat, busy, onSet }: Props) {
   const [text, setText] = useState("");
 
   const handleSet = () => {
-    const n = Number(text);
-    if (Number.isNaN(n)) return;
+    // Number("") is 0, so an empty field would write 0 to the game.
+    const n = text.trim() === "" ? NaN : Number(text);
+    if (!Number.isFinite(n)) return;
     onSet(cheat.id, n);
     setText("");
   };
