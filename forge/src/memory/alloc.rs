@@ -17,8 +17,9 @@
 //!   Wine maps PE image sections as read-only **shared** file mappings, and
 //!   the kernel refuses FOLL_FORCE writes (`/proc/<pid>/mem`, ptrace
 //!   `POKEDATA`) to shared read-only pages. Proton also filters system calls:
-//!   one made from game code raises SIGSYS. So the stub goes into the text of
-//!   a Linux `.so`, which is private and allowed to make system calls.
+//!   while a thread runs game code, one made from outside libc can raise
+//!   SIGSYS. So the stub goes into the text of libc, which is private and
+//!   always allowed to make system calls.
 //!
 //! * All threads are attached (stopped) during injection so no other thread
 //!   can execute the borrowed stub page while it contains our stub.
@@ -290,36 +291,40 @@ pub(crate) mod imp {
         }
     }
 
+    /// Is this maps path the C library (`libc.so.6`, or `libc-2.31.so` before
+    /// glibc 2.34)?
+    fn is_libc(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.starts_with("libc.so") || (name.starts_with("libc-") && name.contains(".so"))
+    }
+
     /// Choose where to write the 3-byte syscall stub.
     ///
     /// The kernel only permits FOLL_FORCE writes (`/proc/<pid>/mem`) to
     /// read-only pages when the mapping is *private* (COW-capable); shared
     /// read-only mappings — Wine's PE image sections — refuse them.
     ///
-    /// Proton also filters system calls: one made from game code raises
-    /// SIGSYS instead of running. Game code can be private too, so stay inside
-    /// a Linux library, whose text is always private: at the victim's current
-    /// RIP if it is in one, otherwise at the start of any. Other private
-    /// executable pages are only for targets without libraries.
+    /// Proton also filters system calls: a blocked one raises SIGSYS instead of
+    /// running. Older versions allow them from any Linux library. Newer ones use
+    /// syscall user dispatch, which allows only libc while the thread runs game
+    /// code. So stay inside libc: at the victim's current RIP if it is there,
+    /// otherwise at the start. Other libraries, then other private executable
+    /// pages, are only for targets without libc.
     fn find_stub_site(rip: usize, maps: &[MemoryRegion]) -> Option<usize> {
-        let is_library = |r: &MemoryRegion| r.path.as_deref().is_some_and(|p| p.contains(".so"));
+        let rank = |r: &MemoryRegion| match r.path.as_deref() {
+            Some(p) if is_libc(p) => 0,
+            Some(p) if p.contains(".so") => 1,
+            Some(p) if !p.is_empty() => 2,
+            _ => 3,
+        };
         let mut candidates: Vec<&MemoryRegion> =
             maps.iter().filter(|r| r.executable && r.private).collect();
-        // Libraries, then other file-backed pages, then anonymous ones.
-        candidates.sort_by_key(|r| {
-            if is_library(r) {
-                0
-            } else if r.path.as_deref().is_some_and(|p| !p.is_empty()) {
-                1
-            } else {
-                2
-            }
-        });
+        candidates.sort_by_key(|r| rank(r));
         let best = *candidates.first()?;
         let at_rip = candidates
             .iter()
             .find(|r| r.start <= rip && rip + STUB_LEN <= r.end)
-            .filter(|r| is_library(r) || !is_library(best));
+            .filter(|r| rank(r) == rank(best));
         Some(at_rip.map_or(best.start, |_| rip))
     }
 

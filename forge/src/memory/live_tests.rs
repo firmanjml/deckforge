@@ -479,3 +479,88 @@ fn live_injection_under_proton_syscall_filter() {
     result.unwrap_or_else(|e| panic!("injection failed: {}", e.message()));
     assert!(alive, "the child died");
 }
+
+/// Newer Proton versions filter with syscall user dispatch: while a thread runs
+/// game code, a system call from anywhere but libc raises SIGSYS, even from
+/// another Linux library.
+#[test]
+#[ignore = "needs ptrace privileges; run explicitly"]
+fn live_injection_under_syscall_user_dispatch() {
+    const GAME_CODE: usize = 0x1000_0000;
+    const OTHER_LIBRARY: usize = 0x2000_0000;
+    const PR_SET_SYSCALL_USER_DISPATCH: libc::c_int = 59;
+    const PR_SYS_DISPATCH_ON: usize = 1;
+    const BLOCK: u8 = 1;
+    const PROT_RX: libc::c_int = libc::PROT_READ | libc::PROT_EXEC;
+    static SELECTOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    let own = maps_of(std::process::id() as i32);
+    let library = |wanted: &dyn Fn(&str) -> bool| {
+        own.iter()
+            .find(|r| {
+                let path = r.path.as_deref().unwrap_or("");
+                r.executable && wanted(path.rsplit('/').next().unwrap_or(path))
+            })
+            .expect("library not mapped")
+    };
+    let libc_text = library(&|name| name.starts_with("libc.so") || name.starts_with("libc-"));
+    let (allowed, allowed_len) = (libc_text.start, libc_text.end - libc_text.start);
+    // Mapped below libc, so it comes first in the maps, as steamclient.so does.
+    let other = library(&|name| name.starts_with("ld-linux"));
+    let other_path = std::ffi::CString::new(other.path.clone().unwrap()).unwrap();
+
+    // SAFETY: the child only calls libc wrappers that are safe after fork, then
+    // spins in "game code" until it is killed.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            let fixed = libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE;
+            let code = libc::mmap(
+                GAME_CODE as *mut _,
+                0x1000,
+                libc::PROT_READ | libc::PROT_WRITE,
+                fixed | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            let fd = libc::open(other_path.as_ptr(), libc::O_RDONLY);
+            let lib = libc::mmap(OTHER_LIBRARY as *mut _, 0x1000, PROT_RX, fixed, fd, 0);
+            if code as usize != GAME_CODE || lib as usize != OTHER_LIBRARY {
+                libc::_exit(1);
+            }
+            std::ptr::copy_nonoverlapping([0xEBu8, 0xFE].as_ptr(), code as *mut u8, 2); // jmp $
+            let ready = libc::mprotect(code, 0x1000, PROT_RX) == 0
+                && libc::prctl(
+                    PR_SET_SYSCALL_USER_DISPATCH,
+                    PR_SYS_DISPATCH_ON,
+                    allowed,
+                    allowed_len,
+                    SELECTOR.as_ptr(),
+                ) == 0;
+            if !ready {
+                libc::_exit(2);
+            }
+            SELECTOR.store(BLOCK, Ordering::SeqCst);
+            let spin: extern "C" fn() -> ! = std::mem::transmute(code);
+            spin()
+        }
+    }
+    assert!(pid > 0, "fork failed");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut exit = 0;
+    let started = unsafe { libc::waitpid(pid, &mut exit, libc::WNOHANG) } == 0;
+    assert!(started, "the child could not set up the filter (status {exit})");
+    let maps = maps_of(pid);
+    let result = (0..20).try_for_each(|_| {
+        let addr = remote_alloc(pid, 0x1000, Some(GAME_CODE), &maps)?;
+        remote_dealloc(pid, addr, 0x1000, &maps)
+    });
+    let alive = unsafe { libc::waitpid(pid, &mut exit, libc::WNOHANG) } == 0;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, &mut exit, 0);
+    }
+    result.unwrap_or_else(|e| panic!("injection failed: {}", e.message()));
+    assert!(alive, "the child died");
+}
