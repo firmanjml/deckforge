@@ -128,15 +128,17 @@ fn scan_string(
     needle: &[u8],
     max: usize,
 ) -> Vec<usize> {
+    use memory::ops::{find_bytes, scan_bounds, MAX_PROCESS_SCAN_REGION};
+
     let mut found = Vec::new();
     for region in maps.iter().filter(|r| r.readable) {
         if found.len() >= max {
             break;
         }
-        if region.size() > 64 * 1024 * 1024 {
+        let Some((start, end)) = scan_bounds(region, 0, usize::MAX, MAX_PROCESS_SCAN_REGION) else {
             continue;
-        }
-        memory::ops::find_bytes(mem, region.start, region.end, needle, 1, max, &mut found);
+        };
+        find_bytes(mem, start, end, needle, 1, max, &mut found);
     }
     found
 }
@@ -556,6 +558,17 @@ mod live_tests {
             let addr = buf.as_ptr() as usize + off;
             assert_eq!(scan(&mut buf, NEEDLE, 100), [addr], "{before} bytes before");
         }
+    }
+
+    #[test]
+    fn scan_string_finds_a_match_in_a_region_over_64_mib() {
+        const MIB: usize = 1024 * 1024;
+        // Pages of a zeroed buffer this large use no memory until written.
+        let mut buf = vec![0u8; 110 * MIB];
+        let off = 100 * MIB;
+        buf[off..off + NEEDLE.len()].copy_from_slice(NEEDLE);
+        let addr = buf.as_ptr() as usize + off;
+        assert_eq!(scan(&mut buf, NEEDLE, 100), [addr]);
     }
 
     #[test]

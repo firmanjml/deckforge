@@ -17,12 +17,17 @@ use crate::resolver::signature::{all_matches, PatternByte};
 /// Cap on scan results returned by one AOB scan (safety valve; CE's aobscan
 /// expects a unique match, and the AA layer enforces that on top).
 pub const MAX_AOB_RESULTS: usize = 4096;
-/// Largest single region an AOB scan will read. Regions are read in chunks, so
-/// this does not guard our memory. A larger region cannot be fully backed on a
-/// 16 GiB Deck, so it is mostly untouched reservation, and reading that costs
-/// seconds of engine time and grows the target's page tables (measured in a dev
-/// container, not on a Deck: 5 GiB/s and 2 MiB of page tables per GiB).
-const MAX_SCAN_REGION: usize = 16 * 1024 * 1024 * 1024;
+/// Largest single range an AOB or module scan will read. Regions are read in
+/// chunks, so this does not guard our memory. A larger region cannot be fully
+/// backed on a 16 GiB Deck, so it is mostly untouched reservation, and reading
+/// that costs seconds of engine time and grows the target's page tables
+/// (measured in a dev container, not on a Deck: 5 GiB/s and 2 MiB of page tables
+/// per GiB).
+pub(crate) const MAX_SCAN_REGION: usize = 16 * 1024 * 1024 * 1024;
+/// Largest single region a scan of the whole process will read. Such a scan
+/// blocks the engine, so it leaves out huge reservations, like the value scanner
+/// does. Scans of one module are bounded by its span and use [`MAX_SCAN_REGION`].
+pub(crate) const MAX_PROCESS_SCAN_REGION: usize = 1024 * 1024 * 1024;
 /// Scan chunk size.
 pub(crate) const SCAN_CHUNK: usize = 4 * 1024 * 1024;
 
@@ -216,15 +221,20 @@ fn first_gap(module: &ModuleInfo) -> usize {
 }
 
 /// `region` clipped to `[lo, hi)`, or `None` when nothing is left to scan or the
-/// result is over [`MAX_SCAN_REGION`], which is logged.
-fn scan_bounds(region: &MemoryRegion, lo: usize, hi: usize) -> Option<(usize, usize)> {
+/// result is over `limit` bytes, which is logged.
+pub(crate) fn scan_bounds(
+    region: &MemoryRegion,
+    lo: usize,
+    hi: usize,
+    limit: usize,
+) -> Option<(usize, usize)> {
     let (start, end) = (region.start.max(lo), region.end.min(hi));
     if start >= end {
         return None;
     }
-    if end - start > MAX_SCAN_REGION {
+    if end - start > limit {
         eprintln!(
-            "[aob_scan] skipping region 0x{start:X}..0x{end:X}: {} bytes is over the {MAX_SCAN_REGION} byte limit",
+            "[forge] scan: skipping region 0x{start:X}..0x{end:X}: {} bytes is over the {limit} byte limit",
             end - start
         );
         return None;
@@ -309,7 +319,7 @@ impl<'a> MemoryOps for LiveMemory<'a> {
                 continue;
             }
             // Clip the region to the requested span.
-            let Some((start, end)) = scan_bounds(region, lo, hi) else {
+            let Some((start, end)) = scan_bounds(region, lo, hi, MAX_SCAN_REGION) else {
                 continue;
             };
             let size = end - start;
@@ -375,7 +385,9 @@ impl<'a> MemoryOps for LiveMemory<'a> {
             if !region.readable {
                 continue;
             }
-            let Some((clipped_start, clipped_end)) = scan_bounds(region, start, stop) else {
+            let Some((clipped_start, clipped_end)) =
+                scan_bounds(region, start, stop, MAX_SCAN_REGION)
+            else {
                 continue;
             };
             let size = clipped_end - clipped_start;
@@ -535,23 +547,25 @@ mod scan_tests {
     #[test]
     fn scan_bounds_clips_to_the_requested_span() {
         let r = region(START, START + 0x1000);
-        assert_eq!(scan_bounds(&r, 0, usize::MAX), Some((START, START + 0x1000)));
+        let bounds = |lo, hi| scan_bounds(&r, lo, hi, 0x1000);
+        assert_eq!(bounds(0, usize::MAX), Some((START, START + 0x1000)));
         assert_eq!(
-            scan_bounds(&r, START + 0x10, START + 0x20),
+            bounds(START + 0x10, START + 0x20),
             Some((START + 0x10, START + 0x20))
         );
-        assert_eq!(scan_bounds(&r, START + 0x1000, usize::MAX), None);
+        assert_eq!(bounds(START + 0x1000, usize::MAX), None);
     }
 
     #[test]
     fn scan_bounds_limits_the_clipped_size_not_the_region_size() {
-        let at_limit = region(START, START + MAX_SCAN_REGION);
-        assert!(scan_bounds(&at_limit, 0, usize::MAX).is_some());
+        const LIMIT: usize = MAX_SCAN_REGION;
+        let at_limit = region(START, START + LIMIT);
+        assert!(scan_bounds(&at_limit, 0, usize::MAX, LIMIT).is_some());
 
-        let over = region(START, START + MAX_SCAN_REGION + 1);
-        assert_eq!(scan_bounds(&over, 0, usize::MAX), None);
+        let over = region(START, START + LIMIT + 1);
+        assert_eq!(scan_bounds(&over, 0, usize::MAX, LIMIT), None);
         assert_eq!(
-            scan_bounds(&over, START, START + 0x1000),
+            scan_bounds(&over, START, START + 0x1000, LIMIT),
             Some((START, START + 0x1000))
         );
     }
