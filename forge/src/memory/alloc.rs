@@ -5,24 +5,28 @@
 //! injection:
 //!
 //! ```text
-//! PTRACE_ATTACH (all threads) ── save victim regs + pick stub page
+//! PTRACE_SEIZE + INTERRUPT (all threads) ── save victim regs + pick stub page
 //!      ── write `syscall; int3` stub ── set mmap/munmap args
 //!      ── PTRACE_CONT ── SIGTRAP at int3 ── read result from RAX
 //!      ── restore bytes + regs ── PTRACE_DETACH (all threads)
 //! ```
 //!
-//! Two details are critical under Proton/Wine:
+//! Three details are critical under Proton/Wine:
 //!
 //! * The stub is *not* blindly written at the victim thread's current RIP.
 //!   Wine maps PE image sections as read-only **shared** file mappings, and
 //!   the kernel refuses FOLL_FORCE writes (`/proc/<pid>/mem`, ptrace
-//!   `POKEDATA`) to shared read-only pages. A parked game thread usually
-//!   sits in PE code, so the stub site is chosen from the maps instead: the
-//!   RIP page only when it is private+executable (native ELF code),
-//!   otherwise any private executable page (e.g. an ELF `.so` text page).
+//!   `POKEDATA`) to shared read-only pages. Proton also filters system calls:
+//!   one made from game code raises SIGSYS. So the stub goes into the text of
+//!   a Linux `.so`, which is private and allowed to make system calls.
 //!
 //! * All threads are attached (stopped) during injection so no other thread
 //!   can execute the borrowed stub page while it contains our stub.
+//!
+//! * Wine signals its threads constantly, so a thread may stop for a signal
+//!   of its own before it stops for us. `PTRACE_ATTACH` would then leave its
+//!   SIGSTOP pending, and that stops the whole game after we detach. Seizing
+//!   sends no signal. A signal that did arrive is handed back on detach.
 //!
 //! This needs the same ptrace privileges the engine already requires for
 //! `process_vm_readv/writev`. Both x86_64 and 32-bit-compat (i386 ABI via
@@ -98,8 +102,28 @@ pub(crate) mod imp {
     const NEAR_WINDOW: u64 = 0x8000_0000; // ±2 GiB
     /// `syscall; int3` / `int 0x80; int3` are both 3 bytes.
     const STUB_LEN: usize = 3;
-    /// Safety valve for the signal pass-through loop while waiting for int3.
+    /// Safety valve for the loop that waits for int3.
     const MAX_CONT_RETRIES: usize = 32;
+    /// Not exported by `libc` for every target.
+    const PTRACE_GETSIGMASK: u32 = 0x420A;
+    const PTRACE_SETSIGMASK: u32 = 0x420B;
+    /// Signals the CPU or kernel raises for the running instruction. They
+    /// cannot be deferred: blocking SIGTRAP would reset the game's handler.
+    const SYNC_SIGNALS: [libc::c_int; 6] = [
+        libc::SIGTRAP,
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+        libc::SIGSYS,
+    ];
+
+    /// A thread held in a ptrace stop.
+    struct Held {
+        tid: i32,
+        /// The signal it was about to receive, delivered on release. 0 if none.
+        signal: libc::c_int,
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Abi {
@@ -161,6 +185,80 @@ pub(crate) mod imp {
         Ok(status)
     }
 
+    /// One ptrace request whose result is only success or failure.
+    fn request(what: u32, tid: i32, addr: usize, data: usize) -> bool {
+        unsafe {
+            libc::ptrace(
+                what as _,
+                tid as pid_t,
+                addr as *mut c_void,
+                data as *mut c_void,
+            ) >= 0
+        }
+    }
+
+    /// The signal a stopped thread is about to receive, or 0 when it stopped
+    /// because of `PTRACE_INTERRUPT`.
+    fn stop_signal(status: libc::c_int) -> libc::c_int {
+        if status >> 16 == libc::PTRACE_EVENT_STOP {
+            0
+        } else {
+            libc::WSTOPSIG(status)
+        }
+    }
+
+    /// Stop every thread of `pid`, leader first.
+    fn hold_threads(pid: i32) -> EngineResult<Vec<Held>> {
+        let mut seen: Vec<i32> = Vec::new();
+        let mut held: Vec<Held> = Vec::new();
+        // A running thread can start another one while we work, so repeat
+        // until a pass finds nothing new.
+        loop {
+            let mut seized: Vec<i32> = Vec::new();
+            for tid in list_threads(pid) {
+                if seen.contains(&tid) {
+                    continue;
+                }
+                seen.push(tid);
+                if request(libc::PTRACE_SEIZE, tid, 0, 0) {
+                    request(libc::PTRACE_INTERRUPT, tid, 0, 0);
+                    seized.push(tid);
+                } else if tid == pid {
+                    let errno = unsafe { *libc::__errno_location() };
+                    return Err(EngineError::InvalidRequest(format!(
+                        "ptrace seize failed (errno {errno})"
+                    )));
+                }
+                // Otherwise the thread exited or is already traced: skip it.
+            }
+            if seized.is_empty() {
+                return Ok(held);
+            }
+            let mut leader_err = None;
+            for tid in seized {
+                match wait_stop(tid) {
+                    Ok(status) => held.push(Held {
+                        tid,
+                        signal: stop_signal(status),
+                    }),
+                    Err(e) if tid == pid => leader_err = Some(e),
+                    Err(_) => {} // exited before it stopped
+                }
+            }
+            if let Some(e) = leader_err {
+                release_threads(&held);
+                return Err(e);
+            }
+        }
+    }
+
+    /// Let every held thread continue, delivering the signal it was owed.
+    fn release_threads(held: &[Held]) {
+        for h in held {
+            request(libc::PTRACE_DETACH, h.tid, 0, h.signal as usize);
+        }
+    }
+
     fn getregs(tid: i32) -> EngineResult<user_regs_struct> {
         unsafe {
             let mut regs: user_regs_struct = MaybeUninit::zeroed().assume_init();
@@ -197,30 +295,32 @@ pub(crate) mod imp {
     /// The kernel only permits FOLL_FORCE writes (`/proc/<pid>/mem`) to
     /// read-only pages when the mapping is *private* (COW-capable); shared
     /// read-only mappings — Wine's PE image sections — refuse them.
-    /// So: prefer the victim's current RIP when its page is
-    /// private+executable (native ELF code); otherwise borrow the start of
-    /// some private executable page (ELF `.so` text is always private).
+    ///
+    /// Proton also filters system calls: one made from game code raises
+    /// SIGSYS instead of running. Game code can be private too, so stay inside
+    /// a Linux library, whose text is always private: at the victim's current
+    /// RIP if it is in one, otherwise at the start of any. Other private
+    /// executable pages are only for targets without libraries.
     fn find_stub_site(rip: usize, maps: &[MemoryRegion]) -> Option<usize> {
-        if let Some(r) = maps.iter().find(|r| r.start <= rip && rip < r.end) {
-            if r.executable && r.private && rip + STUB_LEN <= r.end {
-                return Some(rip);
-            }
-        }
+        let is_library = |r: &MemoryRegion| r.path.as_deref().is_some_and(|p| p.contains(".so"));
         let mut candidates: Vec<&MemoryRegion> =
             maps.iter().filter(|r| r.executable && r.private).collect();
-        // Prefer ELF library text (cold under Proton, always MAP_PRIVATE),
-        // then other file-backed private exec pages, then anonymous ones.
+        // Libraries, then other file-backed pages, then anonymous ones.
         candidates.sort_by_key(|r| {
-            let p = r.path.as_deref().unwrap_or("");
-            if p.contains(".so") {
+            if is_library(r) {
                 0
-            } else if !p.is_empty() {
+            } else if r.path.as_deref().is_some_and(|p| !p.is_empty()) {
                 1
             } else {
                 2
             }
         });
-        candidates.first().map(|r| r.start)
+        let best = *candidates.first()?;
+        let at_rip = candidates
+            .iter()
+            .find(|r| r.start <= rip && rip + STUB_LEN <= r.end)
+            .filter(|r| is_library(r) || !is_library(best));
+        Some(at_rip.map_or(best.start, |_| rip))
     }
 
     /// Execute one syscall inside `pid`, returning its raw result.
@@ -235,68 +335,29 @@ pub(crate) mod imp {
         abi: Abi,
         maps: &[MemoryRegion],
     ) -> EngineResult<u64> {
-        unsafe {
-            let mut attached: Vec<i32> = Vec::new();
-            let mut leader_err: Option<i32> = None;
-            for tid in list_threads(pid) {
-                if libc::ptrace(
-                    libc::PTRACE_ATTACH,
-                    tid as pid_t,
-                    0 as *mut c_void,
-                    0 as *mut c_void,
-                ) < 0
-                {
-                    let errno = *libc::__errno_location();
-                    if tid == pid {
-                        leader_err = Some(errno);
-                    }
-                    // Otherwise: thread raced an exit or is already traced —
-                    // skip it.
-                    continue;
-                }
-                attached.push(tid);
-            }
-            if let Some(errno) = leader_err {
-                for tid in &attached {
-                    libc::ptrace(
-                        libc::PTRACE_DETACH,
-                        *tid as pid_t,
-                        0 as *mut c_void,
-                        0 as *mut c_void,
-                    );
-                }
-                return Err(EngineError::InvalidRequest(format!(
-                    "ptrace attach failed (errno {errno})"
-                )));
-            }
-
-            let result = (|| -> EngineResult<u64> {
-                for tid in &attached {
-                    wait_stop(*tid)?;
-                }
-                remote_syscall_inner(pid, nr, args, abi, maps)
-            })();
-
-            for tid in &attached {
-                libc::ptrace(
-                    libc::PTRACE_DETACH,
-                    *tid as pid_t,
-                    0 as *mut c_void,
-                    0 as *mut c_void,
-                );
-            }
-            result
+        let held = hold_threads(pid)?;
+        let owed = held[0].signal != 0;
+        let mut late: Vec<libc::c_int> = Vec::new();
+        let result = unsafe { remote_syscall_inner(pid, nr, args, abi, maps, owed, &mut late) };
+        release_threads(&held);
+        for signal in late {
+            unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, signal) };
         }
+        result
     }
 
     /// SAFETY: all threads of `pid` must already be attached (stopped) by the
-    /// caller; registers and stub bytes are restored before returning.
+    /// caller; registers and stub bytes are restored before returning. `owed`
+    /// says the victim is about to receive a signal. Signals that interrupt the
+    /// stub and still have to be sent are added to `late`.
     unsafe fn remote_syscall_inner(
         pid: i32,
         nr: u64,
         args: [u64; 6],
         abi: Abi,
         maps: &[MemoryRegion],
+        owed: bool,
+        late: &mut Vec<libc::c_int>,
     ) -> EngineResult<u64> {
         let saved = getregs(pid)?;
         let rip = saved.rip as usize;
@@ -329,6 +390,20 @@ pub(crate) mod imp {
             ));
         }
 
+        // The stub's int3 replaces the pending signal's details, and a handler
+        // must not run while every other thread is stopped. Keep the details
+        // and hold back new signals until the victim is itself again.
+        let mut info: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
+        let info_at = &mut info as *mut _ as usize;
+        let keep_info = owed && request(libc::PTRACE_GETSIGINFO, pid, 0, info_at);
+        let mut mask = 0u64;
+        let mask_len = std::mem::size_of::<u64>();
+        let keep_mask = request(PTRACE_GETSIGMASK, pid, mask_len, &mut mask as *mut _ as usize);
+        if keep_mask {
+            let blocked = SYNC_SIGNALS.iter().fold(!0u64, |m, s| m & !(1 << (s - 1)));
+            request(PTRACE_SETSIGMASK, pid, mask_len, &blocked as *const _ as usize);
+        }
+
         let result = (|| -> EngineResult<u64> {
             crate::memory::writer::write_bytes(pid, stub_addr, &stub)?;
 
@@ -354,40 +429,44 @@ pub(crate) mod imp {
                 }
             }
             regs.rip = stub_addr as u64;
+            // The victim may be inside a system call. Without this the kernel
+            // could restart that call with our registers.
+            regs.orig_rax = u64::MAX;
             setregs(pid, &regs)?;
 
-            // Continue until the victim hits our int3. Other stops (pending
-            // signals — Wine uses them heavily) are passed through.
-            let mut pass_sig: libc::c_int = 0;
-            let mut tries = 0;
-            loop {
-                if libc::ptrace(
-                    libc::PTRACE_CONT,
-                    pid as pid_t,
-                    0 as *mut c_void,
-                    pass_sig as *mut c_void,
-                ) < 0
-                {
+            // Continue until the victim hits our int3.
+            for _ in 0..MAX_CONT_RETRIES {
+                if !request(libc::PTRACE_CONT, pid, 0, 0) {
                     return Err(EngineError::InvalidRequest("PTRACE_CONT failed".into()));
                 }
-                let status = wait_stop(pid)?;
-                let sig = libc::WSTOPSIG(status);
+                let signal = stop_signal(wait_stop(pid)?);
+                if signal == 0 {
+                    continue; // the interrupt we sent while it stopped for a signal
+                }
                 let out = getregs(pid)?;
-                if sig == libc::SIGTRAP && out.rip as usize == stub_addr + STUB_LEN {
+                if signal == libc::SIGTRAP && out.rip as usize == stub_addr + STUB_LEN {
                     return Ok(out.rax);
                 }
-                pass_sig = sig;
-                tries += 1;
-                if tries > MAX_CONT_RETRIES {
-                    return Err(EngineError::InvalidRequest(
-                        "syscall stub was not reached (signal storm?)".into(),
-                    ));
+                if SYNC_SIGNALS.contains(&signal) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "syscall stub failed with signal {signal}"
+                    )));
                 }
+                late.push(signal);
             }
+            Err(EngineError::InvalidRequest(
+                "syscall stub was not reached (signal storm?)".into(),
+            ))
         })();
 
-        // Always restore the original bytes and registers.
+        // Always restore the original bytes, signal state and registers.
         let _ = crate::memory::writer::write_bytes(pid, stub_addr, &saved_bytes);
+        if keep_info {
+            request(libc::PTRACE_SETSIGINFO, pid, 0, info_at);
+        }
+        if keep_mask {
+            request(PTRACE_SETSIGMASK, pid, mask_len, &mask as *const _ as usize);
+        }
         let _ = setregs(pid, &saved);
         result
     }
