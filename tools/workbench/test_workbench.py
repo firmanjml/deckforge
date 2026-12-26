@@ -34,6 +34,7 @@ from session import EngineFailure, Link, LinkError, Session, local_command, read
 
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "relay"))
+import engine as relay_engine  # noqa: E402
 import notices  # noqa: E402
 
 ENGINE = os.environ.get("DECKFORGE_ENGINE_PATH") or os.path.join(
@@ -257,6 +258,65 @@ class NoticeTests(unittest.IsolatedAsyncioTestCase):
                 s.sendto(text.encode(), notices.ADDRESS)
         self.assertEqual(await asyncio.wait_for(got.get(), 5), "Ammo on")
         self.assertEqual(len(await asyncio.wait_for(got.get(), 5)), notices.MAX_LENGTH)
+
+
+# An engine that sends a response of any size, and takes a while to clean up.
+RELAY_ENGINE = """#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    data = "x" * request.get("size", 0)
+    print(json.dumps({"id": request["id"], "ok": True, "data": data}), flush=True)
+    if request["command"] == "shutdown":
+        break
+time.sleep(0.5)
+open(sys.argv[0] + ".cleaned", "w").close()
+"""
+
+
+@unittest.skipIf(os.name == "nt", "needs an executable script")
+class RelayEngineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        self.path = os.path.join(folder, "engine")
+        with open(self.path, "w") as f:
+            f.write(RELAY_ENGINE)
+        os.chmod(self.path, 0o755)
+        self.patch(unittest.mock.patch.dict(os.environ, DECKFORGE_ENGINE_PATH=self.path))
+        self.engine = relay_engine.Engine(logger=lambda text: None)
+        self.addAsyncCleanup(self.engine.stop)
+
+    def patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def set(self, name, value):
+        self.patch(unittest.mock.patch.object(relay_engine, name, value))
+
+    async def test_stop_lets_the_engine_restore_the_game(self):
+        await self.engine.request("ping")
+        await self.engine.stop()
+        self.assertTrue(os.path.exists(self.path + ".cleaned"))
+
+    async def test_stop_does_not_wait_forever(self):
+        self.set("STOP_TIMEOUT", 0.1)
+        await self.engine.request("ping")
+        proc = self.engine._proc
+        await self.engine.stop()
+        self.assertNotEqual(await asyncio.wait_for(proc.wait(), 5), 0)
+        self.assertFalse(os.path.exists(self.path + ".cleaned"))
+
+    async def test_a_large_response_arrives(self):
+        self.set("DEFAULT_TIMEOUT", 5)
+        reply = await self.engine.request("big", size=1_000_000)
+        self.assertEqual(len(reply.get("data", "")), 1_000_000)
+
+    async def test_requests_still_work_after_a_response_that_is_too_large(self):
+        self.set("DEFAULT_TIMEOUT", 1)
+        self.set("MAX_LINE", 1000)
+        self.assertFalse((await self.engine.request("big", size=1_000_000))["ok"])
+        self.assertTrue((await self.engine.request("ping"))["ok"])
 
 
 def use_home(folder):

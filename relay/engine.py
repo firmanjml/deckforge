@@ -94,6 +94,12 @@ def resolve_trainer_dir(binary_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 DEFAULT_TIMEOUT = 15.0
+# How long the engine may take to undo its changes to the game when it stops.
+# Decky kills a plugin that takes much longer to unload.
+STOP_TIMEOUT = 4.0
+# Longest line read from the engine. asyncio's default of 64 KiB is too short
+# for a large trainer or store catalog.
+MAX_LINE = 16 * 1024 * 1024
 
 
 def _envelope(ok: bool, data: Any = None, code: str = "", message: str = "") -> dict:
@@ -137,6 +143,7 @@ class Engine:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                limit=MAX_LINE,
             )
         except (FileNotFoundError, PermissionError, OSError) as e:
             self._proc = None
@@ -153,27 +160,35 @@ class Engine:
     async def stop(self) -> None:
         if not self._proc:
             return
-        # Ask the engine to shut down cleanly, then escalate.
+        # The engine turns cheats off and restores the game's memory before it
+        # exits, so signal it only if it does not exit by itself.
         try:
-            await asyncio.wait_for(self._send("shutdown"), timeout=2.0)
-        except Exception:
-            pass
-        try:
-            self._proc.terminate()
-            await asyncio.wait_for(self._proc.wait(), timeout=3.0)
-        except Exception:
+            await asyncio.wait_for(self._shut_down(self._proc), STOP_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            self._log("forge engine did not exit in time; killing it")
             try:
                 self._proc.kill()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         self._proc = None
         self._fail_pending("engine stopped")
+
+    async def _shut_down(self, proc: asyncio.subprocess.Process) -> None:
+        try:
+            await self._send("shutdown")
+        except (EngineError, OSError):
+            pass  # It is already exiting.
+        await proc.wait()
 
     async def _read_stdout(self) -> None:
         assert self._proc and self._proc.stdout
         try:
             while True:
-                line = await self._proc.stdout.readline()
+                try:
+                    line = await self._proc.stdout.readline()
+                except ValueError:  # Skip it; later responses must still arrive.
+                    self._log(f"forge: response over {MAX_LINE} bytes dropped")
+                    continue
                 if not line:
                     break
                 try:
