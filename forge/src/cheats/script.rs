@@ -31,13 +31,15 @@ use std::sync::{Arc, Mutex};
 use mlua::{Lua, LuaOptions, StdLib, Value, Variadic};
 
 use crate::error::{EngineError, EngineResult};
-use crate::memory::ops::{find_bytes, scan_chunks};
+use crate::memory::ops::{find_bytes, module_span, scan_bounds, scan_chunks, MAX_SCAN_REGION};
 use crate::memory::regions::ReadableRanges;
 use crate::memory::{MemoryAccess, MemoryRegion};
 
-/// Largest single memory region a scan will touch.
-const MAX_SCAN_REGION: usize = 64 * 1024 * 1024;
-/// Result cap for scan_string / scan_pointers_to.
+/// Largest single region a scan of the whole process will read. Such a scan
+/// blocks the engine, so it leaves out huge reservations, like the value scanner
+/// does. Scans of one module are bounded by its span and use [`MAX_SCAN_REGION`].
+const MAX_PROCESS_SCAN_REGION: usize = 1024 * 1024 * 1024;
+/// Result cap for scan_signature_all / scan_string / scan_pointers_to.
 const MAX_SCAN_RESULTS: usize = 4096;
 /// Cap for disasm_targets window.
 const MAX_DISASM_BYTES: usize = 0x4000;
@@ -454,21 +456,29 @@ fn register_trainer_api(lua: &Lua, ctx: SharedCtx) -> mlua::Result<()> {
                         .map_err(lua_err)?;
                     // Scan the module's whole PE span (Proton maps most
                     // sections anonymous, so path filtering is not enough).
-                    let (lo, hi) =
-                        crate::memory::ops::module_span(&mem, &maps, &module).map_err(lua_err)?;
+                    let (lo, hi) = module_span(&mem, &maps, &module).map_err(lua_err)?;
                     let mut out = Vec::new();
-                    'regions: for region in maps.iter() {
-                        if !region.readable || region.size() > MAX_SCAN_REGION {
+                    'regions: for region in maps.iter().filter(|r| r.readable) {
+                        let Some((start, end)) = scan_bounds(region, lo, hi, MAX_SCAN_REGION)
+                        else {
                             continue;
-                        }
-                        let (start, end) = (region.start.max(lo), region.end.min(hi));
+                        };
+                        let mut logged = false;
                         for (addr, len) in scan_chunks(start, end, pat.len() - 1) {
-                            let Ok(data) = mem.read_bytes(addr, len) else {
-                                continue;
+                            let data = match mem.read_bytes(addr, len) {
+                                Ok(data) => data,
+                                Err(e) => {
+                                    if !logged {
+                                        eprintln!("[forge] script scan: skip in region {start:x}-{end:x}: {e}");
+                                        logged = true;
+                                    }
+                                    continue;
+                                }
                             };
                             for m in crate::resolver::signature::all_matches(&data, &pat) {
                                 out.push((addr + m) as i64);
                                 if out.len() >= MAX_SCAN_RESULTS {
+                                    log_result_cap();
                                     break 'regions;
                                 }
                             }
@@ -713,35 +723,30 @@ fn scan_impl(
     // When a module is given, scan its whole PE span (under Proton most PE
     // sections are mapped anonymous, so path filtering alone would miss
     // them).
-    let span = match module {
-        Some(m) => Some(crate::memory::ops::module_span(mem, maps, m).map_err(lua_err)?),
-        None => None,
+    let ((lo, hi), limit) = match module {
+        Some(m) => (module_span(mem, maps, m).map_err(lua_err)?, MAX_SCAN_REGION),
+        None => ((0, usize::MAX), MAX_PROCESS_SCAN_REGION),
     };
     let mut hits = Vec::new();
     for region in maps.iter() {
+        if !region.readable || (writable_only && !region.writable) {
+            continue;
+        }
+        let Some((start, end)) = scan_bounds(region, lo, hi, limit) else {
+            continue;
+        };
+        find_bytes(mem, start, end, needle, align, MAX_SCAN_RESULTS, &mut hits);
         if hits.len() >= MAX_SCAN_RESULTS {
+            log_result_cap();
             break;
         }
-        if !region.readable || region.size() == 0 || region.size() > MAX_SCAN_REGION {
-            continue;
-        }
-        if writable_only && !region.writable {
-            continue;
-        }
-        let (rstart, rend) = match span {
-            Some((lo, hi)) => {
-                let s = region.start.max(lo);
-                let e = region.end.min(hi);
-                (s, e)
-            }
-            None => (region.start, region.end),
-        };
-        if rstart >= rend {
-            continue;
-        }
-        find_bytes(mem, rstart, rend, needle, align, MAX_SCAN_RESULTS, &mut hits);
     }
     Ok(hits)
+}
+
+/// Say that a scan stopped early, so a missing match is not a mystery.
+fn log_result_cap() {
+    eprintln!("[forge] script scan: stopped at the cap of {MAX_SCAN_RESULTS} results");
 }
 
 /// MSVC RTTI class name of the object at `obj` — port of the Rust
@@ -1112,6 +1117,125 @@ mod live_tests {
             // SAFETY: `base` is the start of a live mapping of two pages.
             unsafe { libc::munmap(self.base.cast(), 2 * PAGE) };
         }
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A module laid out like a large game under Proton: a file-backed header
+    /// page, then one 110 MiB anonymous code region. Untouched pages read as
+    /// zeros without using memory.
+    struct LargeImage {
+        base: *mut u8,
+    }
+
+    impl LargeImage {
+        const SIZE: usize = 110 * MIB;
+
+        fn new() -> Self {
+            // SAFETY: an anonymous mapping at an address the kernel picks, used
+            // only through `base` and unmapped on drop.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let image = Self { base: base.cast() };
+            image.plant(0, b"MZ");
+            image.plant(0x3C, &0x80u32.to_ne_bytes());
+            image.plant(0x80 + 24 + 0x38, &(Self::SIZE as u32).to_ne_bytes());
+            image
+        }
+
+        fn plant(&self, off: usize, bytes: &[u8]) -> usize {
+            assert!(off + bytes.len() <= Self::SIZE);
+            // SAFETY: inside the writable mapping, per the assert.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(off), bytes.len()) };
+            self.base as usize + off
+        }
+
+        /// Maps whose code region is reported as `code_size` bytes long, which
+        /// may run past the module.
+        fn maps(&self, code_size: usize) -> Vec<MemoryRegion> {
+            let base = self.base as usize;
+            let region = |start, end, path: Option<&str>| MemoryRegion {
+                start,
+                end,
+                readable: true,
+                writable: true,
+                executable: true,
+                private: true,
+                offset: 0,
+                path: path.map(str::to_string),
+            };
+            let code = base + PAGE;
+            vec![
+                region(base, code, Some("/games/game.exe")),
+                region(code, code + code_size, None),
+            ]
+        }
+
+        fn lua(&self, code_size: usize, code: &str) -> usize {
+            let session = Arc::new(Mutex::new(crate::trainer::session::TrainerSession::new()));
+            let mut e = ScriptEngine::new("game.exe", None, Vec::new(), session);
+            e.resolve(&own_memory(), &self.maps(code_size), code).unwrap()
+        }
+    }
+
+    impl Drop for LargeImage {
+        fn drop(&mut self) {
+            // SAFETY: `base` is the start of a live mapping of `SIZE` bytes.
+            unsafe { libc::munmap(self.base.cast(), Self::SIZE) };
+        }
+    }
+
+    /// Lua that returns the only hit of `scan`, or the number of hits.
+    fn only_hit(scan: &str) -> String {
+        format!("local h = {scan} if #h == 1 then return h[1] end return #h")
+    }
+
+    #[test]
+    fn lua_scans_find_a_match_in_a_region_over_64_mib() {
+        let image = LargeImage::new();
+        let code_size = LargeImage::SIZE - PAGE;
+        let pointee: usize = 0x7ABC_DEF0_1234;
+        let signature = image.plant(100 * MIB, &NEEDLE);
+        let text = image.plant(101 * MIB, b"large-region-text");
+        let pointer = image.plant(102 * MIB, &pointee.to_ne_bytes());
+
+        for (scan, expected) in [
+            ("trainer.scan_signature_all('game.exe', 'DE C0 AD 0B ?? ?? BE EF')".into(), signature),
+            ("trainer.scan_string('large-region-text')".into(), text),
+            ("trainer.scan_string('large-region-text', 'game.exe')".into(), text),
+            (format!("trainer.scan_pointers_to({pointee})"), pointer),
+            (format!("trainer.scan_pointers_to({pointee}, 'game.exe', true)"), pointer),
+        ] {
+            let scan: String = scan;
+            assert_eq!(image.lua(code_size, &only_hit(&scan)), expected, "{scan}");
+        }
+    }
+
+    #[test]
+    fn module_scans_limit_the_module_part_of_a_region_not_the_whole_region() {
+        // The region claims to be larger than any scan limit, but only the part
+        // inside the module counts, and nothing past the module is read.
+        let image = LargeImage::new();
+        let code_size = MAX_SCAN_REGION + PAGE;
+        let addr = image.plant(100 * MIB, &NEEDLE);
+        let text = image.plant(101 * MIB, b"large-region-text");
+
+        let signature = "trainer.scan_signature_all('game.exe', 'DE C0 AD 0B 13 37 BE EF')";
+        assert_eq!(image.lua(code_size, &only_hit(signature)), addr);
+        let in_module = "trainer.scan_string('large-region-text', 'game.exe')";
+        assert_eq!(image.lua(code_size, &only_hit(in_module)), text);
+        // Without a module the whole region counts, so it is skipped.
+        let whole_process = "return #trainer.scan_string('large-region-text')";
+        assert_eq!(image.lua(code_size, whole_process), 0);
     }
 
     const CLASS: &[u8] = b".?AVPlayer@@\0";
