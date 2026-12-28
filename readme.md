@@ -1,5 +1,9 @@
 # DeckForge
 
+**Open-source game trainers for Steam Deck. Control single-player cheats from Gaming Mode - no Windows trainer executables required.**
+
+[Install](#install) | [Use DeckForge](#use-it) | [Trainer catalog](#trainer-catalog) | [FAQ](#faq) | [Developer docs](#developer-documentation)
+
 DeckForge is a native trainer platform for Steam Deck and Decky Loader. It detects the running Steam/Proton game, loads an external trainer package for that Steam AppID, and presents controller-friendly cheat controls in Decky's quick-access menu.
 
 DeckForge does not launch Windows trainer executables. Its Rust engine reads and writes the running game's memory directly through Linux/SteamOS APIs.
@@ -7,6 +11,22 @@ DeckForge does not launch Windows trainer executables. Its Rust engine reads and
 > DeckForge is intended for offline and single-player use. It does not bypass, evade, or hide from anti-cheat systems. Do not attach it to an anti-cheat-protected session.
 
 https://github.com/user-attachments/assets/accb76a1-08ef-4d31-8524-7e989593932b
+
+![DeckForge in Gaming Mode, showing trainer controls for Assassin's Creed Mirage](docs/images/store.jpg)
+
+## At a glance
+
+**Play in Gaming Mode.** DeckForge detects the active Steam/Proton game and puts controller-friendly trainer controls in Decky's Quick Access menu.
+
+**Built-in trainer store.** Browse and install external trainer packages from DeckForge. The store also supports updating and removing packages without rebuilding the plugin.
+
+**Create your own.** DeckForge Workbench lets you create and test trainers from a browser on your PC.
+
+If DeckForge is useful to you, consider starring the repository to help others discover it.
+
+## Trainer catalog
+
+The [trainer catalog](https://github.com/firmanjml/deckforge-trainers/tree/main/trainers) includes packages for games such as Cyberpunk 2077, Hollow Knight: Silksong, Borderlands 4, God of War, SILENT HILL: Townfall, and Black Myth: Wukong. Game updates can affect compatibility; check the catalog or the in-app store for current packages.
 
 ## Install
 
@@ -77,6 +97,18 @@ To remove your installed trainers as well, also delete `~/homebrew/data/DeckForg
 2. Press the **...** button to open the Quick Access menu, then select the **Decky** plug icon and **DeckForge**.
 3. If the game has no trainer yet, select the store icon next to the DeckForge title, open the **Browse** tab, and install one.
 4. Use the toggles, number fields, and buttons to control the cheats.
+
+## FAQ
+
+**Why does installation ask for sudo?** The installer installs the plugin under `~/homebrew/plugins/DeckForge` and restarts Decky Loader.
+
+**What should I know about trainer packages?** They can modify game memory and include scripts. Install packages only from sources you trust; see the [store trust details](docs/STORE.md).
+
+**Can I use it online?** DeckForge is intended for offline and single-player use. Do not attach it to an anti-cheat-protected session.
+
+## Developer documentation
+
+The following sections cover Workbench and trainer internals. For more detail, see the [development guide](docs/DEVELOPMENT.md) and [architecture notes](docs/ARCHITECTURE.md).
 
 ## DeckForge Workbench
 
